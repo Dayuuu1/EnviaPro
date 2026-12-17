@@ -1,0 +1,8 @@
+# Texto con fin de línea normalizado en el repositorio; PowerShell e Inno Setup quedan con CRLF en Windows.
+* text=auto
+*.ps1 text eol=crlf
+*.iss text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.ico binary
+*.apk binary

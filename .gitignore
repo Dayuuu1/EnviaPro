@@ -1,0 +1,15 @@
+# Entorno y compilación
+.venv/
+build/
+dist/
+demo/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Datos: nunca al repositorio (números de teléfono, mensajes y registros de envío)
+*.db
+*.db-wal
+*.db-shm
+*.log

@@ -1,0 +1,35 @@
+[project]
+name = "enviapro"
+version = "1.1.0"
+description = "Envíos masivos de WhatsApp desde teléfonos Android, con protección contra bloqueos (Flet, Windows)"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Dev_Dayuuu" }]
+dependencies = [
+    "flet==1.0.5",
+    "openpyxl==3.1.5",        # listas de contactos y reportes en Excel
+    "pillow==13.0.0",         # imagen adjunta y captura de pantalla del teléfono
+]
+
+[project.optional-dependencies]
+dev = [
+    "flet-desktop==1.0.5",
+    "flet-cli==1.0.5",
+    "flet-web==1.0.5",       # solo para probar la interfaz en el navegador (scripts/capturas.py)
+    "pytest==9.2.0",
+    "playwright==1.66.0",
+    "pyinstaller==6.22.3",
+]
+
+[tool.flet]
+org = "com.devdayuuu"
+product = "EnviaPro"
+company = "Dev_Dayuuu"
+copyright = "(c) 2026 Dev_Dayuuu"
+
+[tool.flet.app]
+path = "src"
+module = "main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
