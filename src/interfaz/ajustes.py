@@ -1,15 +1,17 @@
-"""Ajustes: protección contra bloqueos, horario de envío, WhatsApp, mensajes, herramientas (ADB y scrcpy),
-apariencia, datos y guías. Cada cambio se guarda al momento."""
+"""Ajustes: protección contra bloqueos, horario de envío, WhatsApp en los teléfonos, cuentas vinculadas con QR y
+Telegram, mensajes, respuestas y bajas, herramientas (ADB y scrcpy), apariencia, datos y guías. Cada cambio se guarda
+al momento."""
 
 import os
 
 import flet as ft
 
 from nucleo import config, herramientas, proteccion
+from nucleo.sesiones import modulo_disponible
 from nucleo.utils import ahora, decimal, entero, hora_valida
 
 from . import estilo
-from .componentes import SelectorColor, aviso_riesgo, medidor_riesgo
+from .componentes import COLOR_TIPO, ICONO_TIPO, SelectorColor, aviso_riesgo, medidor_riesgo
 from .estilo import (Marca, accion, actualizar, boton, campo, con_evento, desplegable, fila_ajuste, grupo, secundario,
                      tarea, tarjeta)
 
@@ -17,7 +19,9 @@ APARTADOS = [
     ("proteccion", "Protección", ft.Icons.SHIELD_OUTLINED),
     ("horario", "Horario de envío", ft.Icons.SCHEDULE),
     ("whatsapp", "WhatsApp", ft.Icons.CHAT_OUTLINED),
+    ("cuentas", "Cuentas QR y Telegram", ft.Icons.QR_CODE_2),
     ("mensajes", "Mensajes", ft.Icons.TEXT_SNIPPET_OUTLINED),
+    ("respuestas", "Respuestas y bajas", ft.Icons.REPLY_ALL),
     ("herramientas", "Herramientas", ft.Icons.BUILD_OUTLINED),
     ("apariencia", "Apariencia", ft.Icons.PALETTE_OUTLINED),
     ("datos", "Datos y guías", ft.Icons.FOLDER_OUTLINED),
@@ -107,7 +111,7 @@ class Ajustes:
                 secundario(datos["descripcion"], 12),
                 estilo.separador(),
                 secundario(f"Pausa {datos['espera_min']}-{datos['espera_max']} s · {datos['limite_hora']}/hora · "
-                           f"{datos['limite_dia']}/día por teléfono", 11.5),
+                           f"{datos['limite_dia']}/día por cuenta", 11.5),
             ], spacing=8), padding=16, border_radius=12, expand=True, ink=True,
                 bgcolor=estilo.suave(Marca.primario, 0.06) if activo else ft.Colors.SURFACE,
                 border=ft.Border.all(2 if activo else 1, ft.Colors.PRIMARY if activo else ft.Colors.OUTLINE_VARIANT),
@@ -157,27 +161,42 @@ class Ajustes:
             *[aviso_riesgo("medio", m) for m in motivos],
             tarjeta(personalizado, padding=0),
             grupo([
-                fila_ajuste(ft.Icons.GPP_BAD_OUTLINED, "Si WhatsApp restringe un número, detener todo el envío",
+                fila_ajuste(ft.Icons.LOCAL_FIRE_DEPARTMENT_OUTLINED, "Calentar cada cuenta nueva",
+                            f"Muy recomendado: una cuenta recién agregada empieza con {config.CALENTAMIENTO_BASE} "
+                            f"mensajes al día y sube sola durante {config.CALENTAMIENTO_DIAS} días. Un número nuevo "
+                            "que envía mucho de golpe es lo que más bloquean.",
+                            self._interruptor("calentar_nuevos")),
+                fila_ajuste(ft.Icons.GPP_BAD_OUTLINED, "Si restringen una cuenta, detener todo el envío",
                             "Recomendado: una restricción suele indicar que el ritmo o el mensaje llaman la atención; "
-                            "seguir con los otros teléfonos los expone igual.",
+                            "seguir con las otras cuentas las expone igual.",
                             self._interruptor("detener_todo_si_restringe")),
-                fila_ajuste(ft.Icons.ERROR_OUTLINE, "Fallos seguidos antes de sacar a un teléfono del envío",
-                            "Si un teléfono falla varias veces seguidas (sin señal, WhatsApp cerrado…) deja de enviar "
-                            "y los números quedan para los demás.",
+                fila_ajuste(ft.Icons.PLAYLIST_REMOVE, "Pausar el envío si la lista parece mala",
+                            f"Si después de {config.LISTA_DUDOSA_MINIMO} números más del "
+                            f"{round(config.LISTA_DUDOSA_PROPORCION * 100)} % no tiene la app, el envío se pausa para "
+                            "que revises la lista: las listas compradas o viejas son la causa más común de reportes.",
+                            self._interruptor("pausar_lista_dudosa")),
+                fila_ajuste(ft.Icons.ERROR_OUTLINE, "Fallos seguidos antes de sacar a una cuenta del envío",
+                            "Si una cuenta falla varias veces seguidas (sin señal, WhatsApp cerrado, sesión caída…) "
+                            "deja de enviar y los números quedan para las demás.",
                             self._opciones("fallos_seguidos", [(n, str(n)) for n in (3, 5, 8, 10)], 100)),
             ]),
             tarjeta(ft.Column([
                 ft.Text("Así te protege EnvíaPro", size=14, weight=ft.FontWeight.W_700),
                 *[ft.Row([ft.Icon(ft.Icons.CHECK, size=16, color=estilo.VERDE), secundario(t, 12.5, expand=True)],
                          spacing=8, vertical_alignment=ft.CrossAxisAlignment.START) for t in (
-                    "Escribe como una persona: abre el chat, espera, escribe letra por letra y envía.",
+                    "En los teléfonos escribe como una persona: abre el chat, espera, escribe letra por letra y "
+                    "envía. En las cuentas QR comprueba el número, espera y muestra «escribiendo…» antes de enviar.",
                     "Pausas al azar entre mensajes y descansos largos cada cierto número de envíos.",
-                    "Límites por hora y por día para cada teléfono; los números nuevos empiezan con pocos "
-                    f"({config.CALENTAMIENTO_BASE} el primer día) y suben solos durante "
+                    "Límites por hora y por día para cada cuenta; las cuentas nuevas empiezan con pocos "
+                    f"({config.CALENTAMIENTO_BASE} el primer día) y suben solas durante "
                     f"{config.CALENTAMIENTO_DIAS} días.",
                     "Cada mensaje sale distinto (saludo y cierre al azar, {nombre}, variantes).",
                     "Solo envía dentro del horario elegido y nunca repite a quien ya recibió un mensaje hace poco.",
-                    "Si detecta una restricción, saca a ese teléfono 24 horas y detiene el envío.",
+                    "Los números sin la app también cuentan para los límites y llevan su pausa; si son demasiados, "
+                    "el envío se pausa para que revises la lista.",
+                    "Lee las respuestas: quien responde «NO» o «BAJA» pasa solo a «No contactar».",
+                    f"Si detecta una restricción, detiene el envío y deja descansar esa cuenta "
+                    f"{config.RESTRICCION_HORAS[0]} horas (más si se repite); después vuelve a calentarla.",
                 )]], spacing=8)),
         ], spacing=16)
 
@@ -419,7 +438,8 @@ class Ajustes:
                             "Muy recomendado: WhatsApp detecta los mensajes idénticos enviados en masa.",
                             self._interruptor("variar")),
                 fila_ajuste(ft.Icons.EXIT_TO_APP, "Agregar el texto para darse de baja",
-                            "Valor inicial en las campañas nuevas.", self._interruptor("baja_activa")),
+                            "Valor inicial en las campañas nuevas. Lo que pasa con las respuestas se ajusta en "
+                            "«Respuestas y bajas».", self._interruptor("baja_activa")),
             ]),
             tarjeta(ft.Column([
                 ft.Row([saludos, cierres], spacing=12, vertical_alignment=ft.CrossAxisAlignment.START),
@@ -429,6 +449,162 @@ class Ajustes:
                         ft.Container(expand=True),
                         boton("Guardar textos", ft.Icons.SAVE_OUTLINED, accion(guardar), "primario")]),
             ], spacing=12)),
+        ], spacing=16)
+
+    # ── Cuentas QR y Telegram ──
+
+    def _cuentas(self):
+        app = self.app
+        aj = app.ajustes
+        cuentas = app.db.telefonos()
+        por_tipo = {t: sum(1 for c in cuentas if (c.get("tipo") or "android") == t) for t in config.TIPOS_CUENTA}
+        api_id = campo("api_id", str(aj.get("tg_api_id") or ""), ancho=160, max_length=12,
+                       input_filter=ft.NumbersOnlyInputFilter())
+        api_hash = campo("api_hash", str(aj.get("tg_api_hash") or ""), expand=True, max_length=64, contrasena=True)
+        estado_tg = ft.Container()
+        modulos = ft.Column(spacing=8)
+
+        def pintar_tg(actualizar_=True):
+            listo = bool(str(self.app.ajustes.get("tg_api_id") or "").strip() and
+                         str(self.app.ajustes.get("tg_api_hash") or "").strip())
+            estado_tg.content = (estilo.insignia("Configuradas", estilo.VERDE, ft.Icons.CHECK_CIRCLE) if listo else
+                                 estilo.insignia("Faltan", estilo.AMBAR, ft.Icons.INFO_OUTLINE))
+            if actualizar_:
+                actualizar(estado_tg)
+
+        def guardar_tg():
+            id_ = (api_id.value or "").strip()
+            hash_ = (api_hash.value or "").strip()
+            if (id_ or hash_) and (not id_.isdigit() or len(hash_) < 16):
+                app.aviso("El api_id son solo números y el api_hash es un texto largo de letras y números.", "aviso")
+                return
+            self._guardar(tg_api_id=id_, tg_api_hash=hash_)
+            pintar_tg()
+            app.aviso("Credenciales de Telegram guardadas." if id_ else "Credenciales de Telegram borradas.", "ok")
+
+        def comprobar():
+            modulos.controls = [ft.Row([estilo.girando(16), secundario("Comprobando… (la primera vez tarda unos "
+                                                                       "segundos)", 12.5)], spacing=10)]
+            actualizar(modulos)
+
+            def trabajo():
+                return {t: modulo_disponible(t) for t in ("wa_qr", "telegram")}
+
+            def listo(resultado):
+                modulos.controls = [ft.Row([
+                    ft.Icon(ft.Icons.CHECK_CIRCLE if ok else ft.Icons.CANCEL, size=18,
+                            color=estilo.VERDE if ok else estilo.ROJO),
+                    ft.Column([ft.Text(config.TIPOS_CUENTA[t]["nombre"], size=13),
+                               *([secundario(falta, 11.5)] if falta else [])], spacing=0, expand=True)],
+                    spacing=10, vertical_alignment=ft.CrossAxisAlignment.START) for t, (ok, falta) in resultado.items()]
+                actualizar(modulos)
+            app.en_segundo_plano(trabajo, listo)
+        modulos.controls = [secundario("Revisa que esta instalación pueda vincular cuentas.", 12.5)]
+        pintar_tg(actualizar_=False)
+
+        def dato(tipo):
+            info = config.TIPOS_CUENTA[tipo]
+            return ft.Container(ft.Row([
+                estilo.icono_caja(ICONO_TIPO[tipo], COLOR_TIPO[tipo], 36),
+                ft.Column([ft.Text(str(por_tipo.get(tipo, 0)), size=18, weight=ft.FontWeight.W_700),
+                           secundario(info["nombre"], 11.5)], spacing=0, expand=True)], spacing=10),
+                padding=12, border_radius=10, bgcolor=ft.Colors.SURFACE_CONTAINER_LOW, expand=True)
+
+        return ft.Column([
+            ft.Row([_titulo("Cuentas vinculadas con QR y Telegram",
+                            "Envían sin teléfono conectado a la PC: la sesión queda guardada en esta computadora, "
+                            "igual que WhatsApp Web."), ft.Container(expand=True),
+                    boton("Ir a Cuentas", ft.Icons.DEVICES, accion(app.ir, "telefonos"), "secundario")],
+                   vertical_alignment=ft.CrossAxisAlignment.START),
+            ft.Row([dato(t) for t in config.TIPOS_CUENTA], spacing=10),
+            grupo([
+                fila_ajuste(ft.Icons.MORE_HORIZ, "Mostrar «escribiendo…» antes de cada mensaje",
+                            "La persona ve que estás escribiendo unos segundos, como en una conversación normal. "
+                            "Hace cada envío un poco más lento y mucho más natural.",
+                            self._interruptor("qr_escribiendo")),
+            ]),
+            tarjeta(ft.Column([
+                ft.Row([ft.Text("Credenciales de Telegram", size=14, weight=ft.FontWeight.W_700),
+                        ft.Container(expand=True), estado_tg]),
+                secundario("Telegram pide que cada programa use credenciales propias. Son gratis y se sacan una sola "
+                           "vez: entra a my.telegram.org con tu número, abre «API development tools», crea una "
+                           "aplicación (cualquier nombre) y copia aquí el «App api_id» y el «App api_hash».", 12.5),
+                ft.Row([api_id, api_hash,
+                        boton("Guardar", ft.Icons.SAVE_OUTLINED, accion(guardar_tg), "primario")], spacing=8),
+                estilo.aviso_caja("Se guardan solo en esta PC. No las compartas: con ellas se puede usar tu cuenta.",
+                                  estilo.AMBAR, ft.Icons.LOCK_OUTLINE, 12),
+            ], spacing=10)),
+            tarjeta(ft.Column([
+                ft.Row([ft.Text("Componentes", size=14, weight=ft.FontWeight.W_700), ft.Container(expand=True),
+                        boton("Comprobar", ft.Icons.FACT_CHECK_OUTLINED, accion(comprobar), "fantasma", alto=32)]),
+                modulos,
+                secundario(f"Las sesiones se guardan en {config.SESIONES_DIR}. Quien tenga esos archivos puede usar "
+                           "tus cuentas: no los copies a otras PCs. Al quitar una cuenta en «Cuentas» se cierra la "
+                           "sesión en el teléfono y se borran.", 11.5, selectable=True),
+            ], spacing=10)),
+            tarjeta(ft.Column([
+                ft.Text("Buenas prácticas", size=14, weight=ft.FontWeight.W_700),
+                *[ft.Row([ft.Icon(ft.Icons.CHECK, size=16, color=estilo.VERDE), secundario(t, 12.5, expand=True)],
+                         spacing=8, vertical_alignment=ft.CrossAxisAlignment.START) for t in (
+                    "Escribe solo a personas que te dieron su número o ya son clientes: los reportes son lo que más "
+                    "bloquea, sin importar la forma de envío.",
+                    "Usa una cuenta con nombre y foto de tu negocio. Un perfil vacío genera desconfianza y reportes.",
+                    "Deja que cada cuenta nueva se caliente: unos días de pocos mensajes antes de una campaña grande.",
+                    "Telegram limita mucho escribir a desconocidos: si la cuenta queda limitada, espera y revisa con "
+                    "@SpamBot dentro de Telegram.",
+                )]], spacing=8)),
+        ], spacing=16)
+
+    # ── Respuestas y bajas ──
+
+    def _respuestas(self):
+        app = self.app
+        aj = app.ajustes
+        palabras = campo("Palabras que cuentan como baja (separadas por coma)",
+                         ", ".join(aj.get("baja_palabras") or config.BAJA_PALABRAS), multiline=True, min_lines=2,
+                         max_lines=4, text_size=12.5, expand=True)
+        desde = ahora().replace(hour=0, minute=0, second=0, microsecond=0)
+        hoy = app.db.respuestas_desde(desde)
+        bajas_hoy = app.db.respuestas_desde(desde, solo_bajas=True)
+
+        def guardar():
+            lista = [p.strip().lower() for p in (palabras.value or "").replace("\n", ",").split(",") if p.strip()]
+            self._guardar(baja_palabras=lista or config.BAJA_PALABRAS)
+            app.aviso("Palabras guardadas.", "ok", duracion=2000)
+
+        def restaurar():
+            palabras.value = ", ".join(config.BAJA_PALABRAS)
+            actualizar(palabras)
+            guardar()
+        return ft.Column([
+            ft.Row([_titulo("Respuestas y bajas",
+                            "EnvíaPro lee lo que responden a tus campañas y respeta a quien no quiere recibir más."),
+                    ft.Container(expand=True),
+                    boton("Ver respuestas", ft.Icons.REPLY_ALL, accion(app.ir, "contactos"), "secundario")],
+                   vertical_alignment=ft.CrossAxisAlignment.START),
+            ft.Row([estilo.kpi("Respuestas hoy", f"{hoy:,}", ft.Icons.REPLY, estilo.AZUL),
+                    estilo.kpi("Bajas hoy", f"{bajas_hoy:,}", ft.Icons.PERSON_REMOVE_OUTLINED, estilo.ROJO)],
+                   spacing=12),
+            grupo([
+                fila_ajuste(ft.Icons.EXIT_TO_APP, "Agregar el texto para darse de baja",
+                            "Valor inicial en las campañas nuevas. Quien no tiene cómo salirse de la lista, reporta "
+                            "el número.", self._interruptor("baja_activa")),
+                fila_ajuste(ft.Icons.PERSON_REMOVE_OUTLINED, "Dar de baja sola a quien responde «NO»",
+                            "Pasa el número a «No contactar» y lo quita de las campañas pendientes. En las cuentas "
+                            "QR y Telegram las respuestas llegan al momento; en los teléfonos Android se leen de las "
+                            "notificaciones y de la lista de chats.", self._interruptor("baja_auto")),
+            ]),
+            tarjeta(ft.Column([
+                ft.Row([palabras]),
+                secundario("Cuenta como baja una respuesta que es solo una de estas palabras (o casi), y frases como "
+                           "«no me escriban más» o «quítenme de la lista». «No me llegó el precio» no cuenta.", 12),
+                ft.Row([boton("Restaurar las de fábrica", ft.Icons.RESTART_ALT, accion(restaurar), "fantasma"),
+                        ft.Container(expand=True),
+                        boton("Guardar palabras", ft.Icons.SAVE_OUTLINED, accion(guardar), "primario")]),
+            ], spacing=10)),
+            estilo.aviso_caja("Solo se guardan las respuestas de números a los que les escribiste desde EnvíaPro: tus "
+                              "chats personales no se leen ni se guardan.", estilo.AZUL, ft.Icons.PRIVACY_TIP_OUTLINED,
+                              12.5),
         ], spacing=16)
 
     # ── Herramientas ──

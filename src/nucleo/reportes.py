@@ -4,6 +4,7 @@ import csv
 import json
 import os
 
+from . import config
 from .numeros import normalizar
 from .utils import fh_corta
 
@@ -14,13 +15,23 @@ ESTADOS_DESTINATARIO = {
     "fallido": "No enviado",
     "sin_whatsapp": "Sin WhatsApp",
 }
-COLUMNAS = ["Número", "Nombre", "Estado", "Teléfono", "Fecha y hora", "Detalle", "Mensaje enviado"]
+COLUMNAS = ["Número", "Nombre", "Estado", "Cuenta", "Fecha y hora", "Leído", "Respuesta", "Detalle",
+            "Mensaje enviado"]
+
+
+def estado_visible(estado, canal="whatsapp"):
+    """El nombre del estado para mostrar: «Sin WhatsApp» o «Sin Telegram» según el canal de la campaña."""
+    if estado == "sin_whatsapp":
+        return config.CANALES.get(canal or "whatsapp", config.CANALES["whatsapp"])["sin_cuenta"]
+    return ESTADOS_DESTINATARIO.get(estado, estado)
 
 
 def filas_campana(db, campana_id, estados=None):
     nombres = {t["id"]: t["nombre"] for t in db.telefonos()}
-    return [[d["numero"], d["nombre"], ESTADOS_DESTINATARIO.get(d["estado"], d["estado"]),
-             nombres.get(d["telefono_id"], ""), fh_corta(d["hora"]) if d["hora"] else "", d["detalle"] or "",
+    canal = (db.campana(campana_id) or {}).get("canal") or "whatsapp"
+    return [[d["numero"], d["nombre"], estado_visible(d["estado"], canal), nombres.get(d["telefono_id"], ""),
+             fh_corta(d["hora"]) if d["hora"] else "", fh_corta(d["leido"]) if d.get("leido") else "",
+             (d.get("respuesta") or "").replace("\n", " / "), d["detalle"] or "",
              (d["texto"] or "").replace("\n", " / ")]
             for d in db.destinatarios(campana_id, estados)]
 
@@ -35,8 +46,10 @@ def exportar_excel(db, campana_id, ruta, estados=None):
     hoja.title = "Destinatarios"
     hoja.append([campana["nombre"]])
     hoja["A1"].font = Font(bold=True, size=14)
+    sin_cuenta = estado_visible("sin_whatsapp", campana.get("canal"))
     hoja.append([f"Creada: {fh_corta(campana['creada'])} · Enviados: {conteo['enviado']} · No enviados: "
-                 f"{conteo['fallido']} · Sin WhatsApp: {conteo['sin_whatsapp']} · Pendientes: {conteo['pendiente']}"])
+                 f"{conteo['fallido']} · {sin_cuenta}: {conteo['sin_whatsapp']} · Pendientes: {conteo['pendiente']}"
+                 f" · Respondieron: {conteo['respuestas']}"])
     hoja.append([])
     hoja.append(COLUMNAS)
     for celda in hoja[4]:
@@ -45,7 +58,7 @@ def exportar_excel(db, campana_id, ruta, estados=None):
         celda.alignment = Alignment(vertical="center")
     for fila in filas_campana(db, campana_id, estados):
         hoja.append(fila)
-    for columna, ancho in zip("ABCDEFG", (16, 26, 14, 18, 18, 40, 80)):
+    for columna, ancho in zip("ABCDEFGHI", (16, 26, 14, 18, 18, 16, 40, 40, 80)):
         hoja.column_dimensions[columna].width = ancho
     hoja.freeze_panes = "A5"
     libro.save(ruta)
@@ -69,6 +82,27 @@ def exportar_numeros_excel(numeros, ruta, titulo="Números"):
     for n in numeros:
         hoja.append([n])
     hoja.column_dimensions["A"].width = 18
+    libro.save(ruta)
+    return ruta
+
+
+def exportar_respuestas_excel(db, ruta):
+    """Todas las respuestas recibidas: número, texto, si pidió la baja, cuenta, campaña y fecha."""
+    import openpyxl
+    from openpyxl.styles import Font
+    cuentas = {t["id"]: t["nombre"] for t in db.telefonos()}
+    campanas = {c["id"]: c["nombre"] for c in db.campanas()}
+    libro = openpyxl.Workbook()
+    hoja = libro.active
+    hoja.title = "Respuestas"
+    hoja.append(["Número", "Respuesta", "Pidió la baja", "Cuenta", "Campaña", "Fecha y hora"])
+    for celda in hoja[1]:
+        celda.font = Font(bold=True)
+    for r in db.respuestas(limite=1_000_000):
+        hoja.append([r["numero"], r["texto"], "Sí" if r["baja"] else "", cuentas.get(r["telefono_id"], ""),
+                     campanas.get(r["campana_id"], ""), fh_corta(r["fecha"])])
+    for columna, ancho in zip("ABCDEF", (16, 60, 14, 22, 28, 18)):
+        hoja.column_dimensions[columna].width = ancho
     libro.save(ruta)
     return ruta
 

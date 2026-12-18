@@ -1,16 +1,19 @@
-"""Motor de envío: ejecuta una campaña con varios teléfonos a la vez.
+"""Motor de envío: ejecuta una campaña con varias cuentas a la vez (teléfonos Android y cuentas vinculadas con QR).
 
-- Cola compartida: cada teléfono toma el siguiente número en cuanto termina el suyo (reparto dinámico).
+- Cola compartida: cada cuenta toma el siguiente número en cuanto termina el suyo (reparto dinámico).
 - Antes de cada mensaje se revisan los frenos de protección: horario, límite diario (con calentamiento), límite
-  por hora y descansos largos. Si toca esperar, el teléfono espera (la campaña sigue sola cuando se puede).
+  por hora y descansos largos. Si toca esperar, la cuenta espera (la campaña sigue sola cuando se puede).
+- Un número sin la app también lleva su pausa y cuenta para los límites: buscar números a ritmo de robot es lo que
+  hace un robot. Si muchos números de la lista no tienen la app, el envío se pausa y avisa (lista dudosa).
 - Cada destinatario guarda su estado en la base al instante: si el programa se cierra, la campaña continúa donde
-  quedó. Lo que estaba «enviando» vuelve a la cola (nunca se da por enviado sin confirmarlo en pantalla).
-- Si WhatsApp restringe una cuenta, ese teléfono sale y queda marcado 24 h; por defecto se detiene toda la
-  campaña para no exponer las demás cuentas.
+  quedó. Lo que estaba «enviando» vuelve a la cola (nunca se da por enviado sin confirmarlo).
+- Si WhatsApp (o Telegram) restringe una cuenta, esa cuenta sale, queda fuera 48 h (más si se repite) y al volver
+  calienta de nuevo desde cero; por defecto se detiene toda la campaña para no exponer las demás cuentas.
+- Las respuestas de los destinatarios se leen mientras se envía: quien pide la baja pasa a «No contactar».
 - Pausar o detener corta las esperas al momento; el mensaje en curso, si aún no se envió, vuelve a la cola.
 
 La interfaz recibe los cambios por `al_evento(tipo, datos)` desde los hilos de envío: «estado», «telefono»,
-«progreso», «registro», «restringido» y «fin».
+«progreso», «registro», «restringido», «respuesta», «lista_dudosa» y «fin».
 """
 
 import os
@@ -20,12 +23,13 @@ import threading
 import time
 from datetime import timedelta
 
-from . import config, mensajes, proteccion
+from . import bajas, config, mensajes, proteccion
 from .adb import AdbError
 from .proteccion import Reglas
+from .sesiones import RemitenteSesion
 from .utils import ahora, decimal, entero, fh_desde, fh_texto, mantener_despierto, numero_visible, plural
-from .whatsapp import (CuentaRestringida, Detenido, EnvioFallido, Remitente, SinWhatsApp, preparar_teclado,
-                       restaurar_teclado)
+from .whatsapp import (CuentaRestringida, Detenido, EnvioFallido, EsperaForzada, Remitente, SinWhatsApp,
+                       preparar_teclado, restaurar_teclado)
 
 ESTADOS_CAMPANA = {
     "lista": "Lista para enviar",
@@ -67,6 +71,9 @@ class Motor:
         self.ajustes = {}
         self.reglas = None
         self.respiro = 1.0                  # segundos entre un mensaje y el siguiente, además de la pausa
+        self.intentos = 0                   # números procesados en este envío (para detectar una lista dudosa)
+        self.sin_cuenta = 0                 # de ellos, cuántos no tenían la app
+        self._aviso_dudosa = False
 
     # ── Estado ──
 
@@ -133,18 +140,23 @@ class Motor:
         if campana["imagen"] and not os.path.isfile(campana["imagen"]):
             raise ValueError("No se encuentra la imagen de la campaña. Edita la campaña o vuelve a elegirla.")
         ajustes = self.db.ajustes()
+        canal = campana.get("canal") or "whatsapp"
+        plataforma = config.CANALES[canal]["nombre"]
         ids = list(telefono_ids or campana["telefonos"] or [])
-        listos = {e.telefono["id"]: e for e in self.dispositivos.listos()}
+        listos = {e.telefono["id"]: e for e in self.dispositivos.listos(canal)}
         elegidos = [listos[i] for i in ids if i in listos] if ids else list(listos.values())
         restringidos = [e.telefono["nombre"] for e in elegidos if proteccion.restringido(e.telefono)]
         elegidos = [e for e in elegidos if not proteccion.restringido(e.telefono) and e.telefono.get("activo", 1)]
         if not elegidos:
-            extra = f" ({', '.join(restringidos)} con restricción de WhatsApp)" if restringidos else ""
-            raise ValueError("Ninguno de los teléfonos elegidos está conectado y disponible" + extra + ".")
+            extra = f" ({', '.join(restringidos)} con restricción de {plataforma})" if restringidos else ""
+            raise ValueError(f"Ninguna de las cuentas de {plataforma} elegidas está conectada y disponible" + extra +
+                             ".")
 
         self.campana_id, self.campana, self.ajustes = campana_id, campana, ajustes
         self.reglas = Reglas.desde(ajustes)
         self.motivo_fin = ""
+        self.intentos = self.sin_cuenta = 0
+        self._aviso_dudosa = False
         self._detener.clear()
         self._continuar.set()
         self.estado = "enviando"
@@ -153,17 +165,18 @@ class Motor:
         hoy = self.db.enviados_hoy_por_telefono()
         self.telefonos = {
             e.telefono["id"]: {"nombre": e.telefono["nombre"], "clave": "iniciando", "texto": "Preparando…",
-                               "hasta": None, "enviados": 0, "fallidos": 0, "via": e.via,
+                               "hasta": None, "enviados": 0, "fallidos": 0, "via": e.via, "tipo": e.tipo,
                                "hoy": hoy.get(e.telefono["id"], 0),
                                "limite": proteccion.limite_del_telefono(self.reglas, e.telefono)}
             for e in elegidos}
         conteo = self.db.conteo(campana_id)
-        self._anotar(f"Envío iniciado: {plural(conteo['pendiente'], 'número pendiente', 'números pendientes')} con "
-                     f"{plural(len(elegidos), 'teléfono')} ({', '.join(e.telefono['nombre'] for e in elegidos)}).")
+        self._anotar(f"Envío por {plataforma} iniciado: "
+                     f"{plural(conteo['pendiente'], 'número pendiente', 'números pendientes')} con "
+                     f"{plural(len(elegidos), 'cuenta')} ({', '.join(e.telefono['nombre'] for e in elegidos)}).")
         if quitados:
             self._anotar(f"Se quitaron {plural(quitados, 'número')} que están en «No contactar».", "aviso")
         if restringidos:
-            self._anotar(f"No participan por restricción de WhatsApp: {', '.join(restringidos)}.", "aviso")
+            self._anotar(f"No participan por restricción de {plataforma}: {', '.join(restringidos)}.", "aviso")
         self._hilos = [threading.Thread(target=self._trabajar, args=(e,), daemon=True) for e in elegidos]
         for h in self._hilos:
             h.start()
@@ -212,6 +225,13 @@ class Motor:
 
         def avisar(texto, paso=None):
             self._fijar(tid, "enviando", texto, paso=paso)
+        if (telefono.get("tipo") or "android") != "android":
+            sesion = self.dispositivos.sesiones.sesion(tid) if getattr(self.dispositivos, "sesiones", None) else None
+            if sesion is None:
+                raise EnvioFallido("la cuenta vinculada no está iniciada")
+            return RemitenteSesion(sesion, escribiendo=bool(self.ajustes.get("qr_escribiendo", True)),
+                                   seguir=self._seguir, esperar=esperar, dormir=self._esperar, avisar=avisar,
+                                   rng=self.rng)
         return crear_remitente(self.dispositivos.adb, serial, self.ajustes, telefono, seguir=self._seguir,
                                esperar=esperar, avisar=avisar)
 
@@ -220,7 +240,8 @@ class Motor:
         tid, nombre = telefono["id"], telefono["nombre"]
         campana = self.campana
         imagen = campana["imagen"] or None
-        humano = campana["modo"] == "humano" and not imagen
+        android = (telefono.get("tipo") or "android") == "android"
+        humano = android and campana["modo"] == "humano" and not imagen
         adb = self.dispositivos.adb
         fallos_max = entero(self.ajustes.get("fallos_seguidos"), 5, 1)
         try:
@@ -233,7 +254,7 @@ class Motor:
                                  nombre)
                     self._fijar(tid, "fuera", "No se pudo activar el teclado ADB")
                     return
-            self._bucle(tid, nombre, serial, remitente, imagen, fallos_max)
+            self._bucle(telefono, serial, remitente, imagen, fallos_max)
         except Exception as e:      # un fallo inesperado no debe pasar desapercibido
             self._anotar(f"Error inesperado; este teléfono dejó de enviar: {e!r}", "error", nombre)
             self._fijar(tid, "fuera", "Error inesperado")
@@ -249,8 +270,10 @@ class Motor:
                     t["clave"], t["texto"], t["hasta"] = "terminado", "Terminó su parte", None
             self._emitir("telefono", tid)
 
-    def _bucle(self, tid, nombre, serial, remitente, imagen, fallos_max):
+    def _bucle(self, cuenta, serial, remitente, imagen, fallos_max):
+        tid, nombre = cuenta["id"], cuenta["nombre"]
         reglas, campana = self.reglas, self.campana
+        plataforma = config.CANALES[campana.get("canal") or "whatsapp"]["nombre"]
         fallos = seguidos = 0
         tope_descanso = reglas.siguiente_descanso(self.rng)
         anterior = None
@@ -313,6 +336,7 @@ class Motor:
             destinatario = destino["nombre"] or numero_visible(numero)
             self._fijar(tid, "enviando", f"Abriendo el chat con {destinatario}", paso="buscando",
                         destino=destinatario)
+            pausa_extra = None
             try:
                 remitente.enviar(numero, texto, modo=campana["modo"], espera=reglas.pausa(self.rng), imagen=imagen)
             except Detenido:
@@ -320,28 +344,31 @@ class Motor:
                 continue
             except CuentaRestringida as e:
                 self.db.devolver(destino["id"])
-                self.db.guardar_telefono({"id": tid, "restringido_en": fh_texto(ahora()),
-                                          "restringido_detalle": str(e)[:300]})
-                self._anotar(f"WhatsApp RESTRINGIÓ esta cuenta: {e}", "error", nombre)
-                self._fijar(tid, "restringido", "Cuenta restringida por WhatsApp")
-                self._emitir("restringido", {"telefono": nombre, "detalle": str(e)})
-                if self.ajustes.get("detener_todo_si_restringe", True):
-                    self.motivo_fin = "restriccion"
-                    self._anotar("Se detiene la campaña para proteger las demás cuentas.", "aviso")
-                    self.detener("restriccion")
+                self._restringir(cuenta, plataforma, e)
                 break
             except SinWhatsApp as e:
                 self.db.marcar(destino["id"], "sin_whatsapp", tid, str(e))
                 self._sumar(tid, "fallidos")
+                self._sumar(tid, "hoy")
                 self._fijar(tid, ultimo={"a": destinatario, "estado": "sin_whatsapp", "hora": ahora()})
-                self._anotar(f"{numero_visible(numero)} no tiene WhatsApp.", "aviso", nombre)
+                self._anotar(f"{numero_visible(numero)} no tiene {plataforma}.", "aviso", nombre)
+                self._contar(sin_cuenta=True)
+                pausa_extra = f"Pausa de protección tras un número sin {plataforma}"
+            except EsperaForzada as e:
+                self.db.devolver(destino["id"])
+                fin = ahora() + timedelta(seconds=e.segundos)
+                self._anotar(f"{plataforma} pide una pausa: {e}. La cuenta sigue {cuando(fin)}.", "aviso", nombre)
+                self._fijar(tid, "esperando", f"{plataforma} pidió una pausa: sigue {cuando(fin)}", hasta=fin,
+                            desde=ahora())
+                self._esperar_hasta(fin)
+                continue
             except Exception as e:
                 fallos += 1
-                caido = isinstance(e, (subprocess.TimeoutExpired, AdbError)) or not self._en_linea(serial)
+                caido = isinstance(e, (subprocess.TimeoutExpired, AdbError)) or not self._en_linea(cuenta, serial)
                 if caido or fallos >= fallos_max:
                     self.db.devolver(destino["id"])
-                    motivo = "el teléfono no responde" if caido else f"{fallos} fallos seguidos"
-                    self._anotar(f"Sale del envío ({motivo}): {e}. Su número vuelve a la cola; los demás teléfonos "
+                    motivo = "la cuenta no responde" if caido else f"{fallos} fallos seguidos"
+                    self._anotar(f"Sale del envío ({motivo}): {e}. Su número vuelve a la cola; las demás cuentas "
                                  "continúan.", "error", nombre)
                     self._fijar(tid, "fuera", f"Salió del envío: {motivo}")
                     break
@@ -349,8 +376,9 @@ class Motor:
                 self._sumar(tid, "fallidos")
                 self._fijar(tid, ultimo={"a": destinatario, "estado": "fallido", "hora": ahora()})
                 self._anotar(f"No se envió a {numero_visible(numero)}: {e}", "error", nombre)
+                pausa_extra = "Pausa de protección tras un envío fallido"
             else:
-                self.db.marcar(destino["id"], "enviado", tid, "", texto)
+                self.db.marcar(destino["id"], "enviado", tid, "", texto, getattr(remitente, "ultimo_id", ""))
                 fallos = 0
                 seguidos += 1
                 self._sumar(tid, "enviados")
@@ -358,15 +386,91 @@ class Motor:
                 self._fijar(tid, "enviando", "¡Enviado!", paso="enviado",
                             ultimo={"a": destinatario, "estado": "enviado", "hora": ahora()})
                 self._anotar(f"Enviado a {numero_visible(numero)}", "ok", nombre)
+                self._contar(sin_cuenta=False)
             self._emitir("progreso", self.campana_id)
+            self._leer_respuestas(tid, remitente)
+            if pausa_extra and self._seguir():
+                segundos = reglas.pausa(self.rng)
+                momento = ahora()
+                self._fijar(tid, "pausa", pausa_extra, hasta=momento + timedelta(seconds=segundos), desde=momento,
+                            paso="leyendo")
+                self._esperar(segundos)
             self._esperar(self.respiro)
+
+    def _restringir(self, cuenta, plataforma, error):
+        """La plataforma restringió la cuenta: queda fuera (más tiempo si se repite), calentará de nuevo al volver
+        y, si así se eligió, se detiene toda la campaña."""
+        tid, nombre = cuenta["id"], cuenta["nombre"]
+        actual = self.db.telefono(tid) or cuenta
+        if not proteccion.restringido(actual):         # la sesión QR pudo haberla guardado un instante antes
+            self.db.guardar_telefono({"id": tid, **proteccion.nueva_restriccion(actual, str(error))})
+            actual = self.db.telefono(tid) or actual
+        fin = proteccion.fin_restriccion(actual)
+        veces = entero(actual.get("restricciones"), 1, 1)
+        self._anotar(f"{plataforma} RESTRINGIÓ esta cuenta: {error}. Queda fuera de los envíos hasta "
+                     f"{cuando(fin) if fin else 'nuevo aviso'} y al volver calentará desde cero"
+                     + (f" (es su restricción número {veces} en poco tiempo)" if veces > 1 else "") + ".",
+                     "error", nombre)
+        self._fijar(tid, "restringido", f"Cuenta restringida por {plataforma}")
+        self._emitir("restringido", {"telefono": nombre, "detalle": str(error), "id": tid, "hasta": fin,
+                                     "veces": veces, "plataforma": plataforma})
+        if self.ajustes.get("detener_todo_si_restringe", True):
+            self.motivo_fin = "restriccion"
+            self._anotar("Se detiene la campaña para proteger las demás cuentas.", "aviso")
+            self.detener("restriccion")
+
+    def _contar(self, sin_cuenta):
+        """Lleva la cuenta de números sin la app; si son demasiados, pausa el envío (la lista es dudosa)."""
+        with self._candado:
+            self.intentos += 1
+            self.sin_cuenta += int(bool(sin_cuenta))
+            intentos, sin = self.intentos, self.sin_cuenta
+            dudosa = (not self._aviso_dudosa and intentos >= config.LISTA_DUDOSA_MINIMO and
+                      sin / intentos >= config.LISTA_DUDOSA_PROPORCION)
+            if dudosa:
+                self._aviso_dudosa = True
+        if dudosa and self.ajustes.get("pausar_lista_dudosa", True):
+            plataforma = config.CANALES[(self.campana or {}).get("canal") or "whatsapp"]["nombre"]
+            porcentaje = round(100 * sin / intentos)
+            self._anotar(f"{porcentaje}% de los números probados no tienen {plataforma} ({sin} de {intentos}). Una "
+                         "lista así suele ser vieja o comprada, y trae reportes y bloqueos: se pausa el envío.", "error")
+            self._emitir("lista_dudosa", {"intentos": intentos, "sin_cuenta": sin, "porcentaje": porcentaje,
+                                          "plataforma": plataforma, "campana_id": self.campana_id})
+            self.pausar()
+
+    def _leer_respuestas(self, tid, remitente):
+        """Las respuestas que el teléfono vio mientras enviaba (las cuentas QR las reciben al instante)."""
+        tomar = getattr(remitente, "tomar_respuestas", None)
+        if tomar is None:
+            return
+        try:
+            respuestas = tomar()
+        except Exception:
+            return
+        for numero, texto in respuestas:
+            self.registrar_respuesta(tid, numero, texto)
+
+    def registrar_respuesta(self, telefono_id, numero, texto):
+        """Guarda la respuesta de un destinatario (y lo da de baja si lo pide). Devuelve la respuesta o None."""
+        try:
+            respuesta = bajas.procesar_respuesta(self.db, telefono_id, numero, texto, self.ajustes or None)
+        except Exception:
+            return None
+        if respuesta:
+            self._emitir("respuesta", respuesta)
+            if respuesta.get("campana_id") == self.campana_id:
+                self._emitir("progreso", self.campana_id)
+        return respuesta
 
     def _sumar(self, tid, campo):
         with self._candado:
             if tid in self.telefonos:
                 self.telefonos[tid][campo] = self.telefonos[tid].get(campo, 0) + 1
 
-    def _en_linea(self, serial):
+    def _en_linea(self, cuenta, serial):
+        en_linea = getattr(self.dispositivos, "en_linea", None)
+        if en_linea is not None:
+            return en_linea(cuenta, serial)
         adb = self.dispositivos.adb
         return adb.en_linea(serial) if adb is not None else True
 
@@ -387,10 +491,11 @@ class Motor:
         else:
             final = "pausada"           # todos los teléfonos salieron (desconectados o con fallos)
         self.db.actualizar_campana(cid, estado=final, terminada=fh_texto(ahora()) if final == "terminada" else None)
+        sin_cuenta = config.CANALES[(self.campana or {}).get("canal") or "whatsapp"]["sin_cuenta"].lower()
         resumen = (f"{plural(conteo['enviado'], 'enviado')}, {plural(conteo['fallido'], 'fallido')}, "
-                   f"{conteo['sin_whatsapp']} sin WhatsApp y {plural(conteo['pendiente'], 'pendiente')}")
+                   f"{conteo['sin_whatsapp']} {sin_cuenta} y {plural(conteo['pendiente'], 'pendiente')}")
         textos = {"terminada": "Campaña terminada", "detenida": "Envío detenido",
-                  "pausada": "Ningún teléfono pudo continuar"}
+                  "pausada": "Ninguna cuenta pudo continuar"}
         self._anotar(f"{textos[final]}: {resumen}.", "ok" if final == "terminada" else "aviso")
         self.estado = "inactivo"
         self._emitir("fin", {"campana_id": cid, "estado": final, "conteo": conteo, "motivo": self.motivo_fin})
@@ -401,11 +506,18 @@ class Motor:
     def enviar_prueba(self, telefono_id, numero, texto, modo="humano", imagen=None):
         """Envía un mensaje suelto (para probar cómo se ve). No usa la cola ni las pausas de protección."""
         if self.activo and telefono_id in self.telefonos:
-            raise ValueError("Ese teléfono está enviando una campaña. Usa otro o espera a que termine.")
+            raise ValueError("Esa cuenta está enviando una campaña. Usa otra o espera a que termine.")
         telefono = self.db.telefono(telefono_id)
         serial = self.dispositivos.serial_de(telefono_id)
         if not telefono or not serial:
-            raise ValueError("El teléfono elegido no está conectado.")
+            raise ValueError("La cuenta elegida no está conectada.")
+        if (telefono.get("tipo") or "android") != "android":
+            sesion = self.dispositivos.sesiones.sesion(telefono_id)
+            remitente = RemitenteSesion(sesion, escribiendo=False)
+            remitente.enviar(numero, texto, espera=0, imagen=imagen)
+            self.db.registrar_suelto(telefono_id, numero, texto)
+            self.db.anotar(f"Mensaje de prueba enviado a {numero_visible(numero)}", None, telefono["nombre"], "ok")
+            return True
         remitente = crear_remitente(self.dispositivos.adb, serial, self.db.ajustes(), telefono)
         humano = modo == "humano" and not imagen
         try:

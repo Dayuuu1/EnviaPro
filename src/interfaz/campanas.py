@@ -6,7 +6,7 @@ from nucleo import config
 from nucleo.utils import fh_relativa, plural, sin_tildes
 
 from . import estilo
-from .componentes import barra_conteo, insignia_campana
+from .componentes import COLOR_TIPO, barra_conteo, insignia_campana
 from .estilo import Tabla, accion, actualizar, boton, campo, con_evento, secundario
 
 FILTROS = [("todas", "Todas"), ("pendientes", "Con pendientes"), ("terminadas", "Terminadas")]
@@ -22,7 +22,8 @@ class Campanas:
         self.chips = ft.Row(spacing=6)
         self.subtitulo = secundario("", 13)
         self.tabla = Tabla([("Campaña", None), ("Estado", 130), ("Avance", 200), ("Enviados", 80, "der"),
-                            ("No enviados", 95, "der"), ("Pendientes", 90, "der"), ("Forma", 120)],
+                            ("No enviados", 95, "der"), ("Pendientes", 90, "der"), ("Respondieron", 100, "der"),
+                            ("Canal", 140)],
                            al_tocar=self._abrir, alto_fila=58,
                            vacio=estilo.estado_vacio(ft.Icons.CAMPAIGN_OUTLINED, "Aún no hay campañas",
                                                      "Una campaña es una lista de números y un mensaje. Prepara la "
@@ -81,11 +82,24 @@ class Campanas:
                 estilo.celda_texto(f"{conteo['enviado']:,}", peso=ft.FontWeight.W_600),
                 estilo.celda_texto(f"{conteo['fallido'] + conteo['sin_whatsapp']:,}", secundario_=True),
                 estilo.celda_texto(f"{conteo['pendiente']:,}", secundario_=not conteo["pendiente"]),
-                estilo.celda_texto("Imagen" if c["imagen"] else config.MODOS.get(c["modo"], ("",))[0].split(" (")[0],
-                                   secundario_=True),
+                estilo.celda_texto(f"{conteo.get('respuestas', 0):,}", secundario_=not conteo.get("respuestas")),
+                self._canal(c),
             ]))
         self.tabla.filas(filas)
         actualizar(self.subtitulo)
+
+    @staticmethod
+    def _canal(c):
+        """WhatsApp o Telegram, y debajo la forma de envío (la de los teléfonos Android)."""
+        canal = c.get("canal") or "whatsapp"
+        forma = ("Con imagen" if c["imagen"] else
+                 config.MODOS.get(c["modo"], ("",))[0].split(" (")[0] if canal == "whatsapp" else "")
+        color = COLOR_TIPO["telegram" if canal == "telegram" else "wa_qr"]
+        return ft.Column([
+            ft.Row([ft.Icon(ft.Icons.SEND if canal == "telegram" else ft.Icons.CHAT, size=14, color=color),
+                    ft.Text(config.CANALES[canal]["nombre"], size=12.5, weight=ft.FontWeight.W_600)], spacing=5,
+                   tight=True),
+            *([secundario(forma, 11)] if forma else [])], spacing=1, tight=True)
 
     def _abrir(self, campana_id):
         self.app.ver_campana(campana_id)

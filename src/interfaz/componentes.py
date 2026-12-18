@@ -2,8 +2,9 @@
 
 import flet as ft
 
+from nucleo import config
 from nucleo.campanas import ESTADOS_CAMPANA
-from nucleo.reportes import ESTADOS_DESTINATARIO
+from nucleo.reportes import estado_visible
 
 from . import estilo
 from .estilo import Marca, secundario
@@ -16,7 +17,12 @@ ICONO_CAMPANA = {"lista": ft.Icons.SCHEDULE_SEND_OUTLINED, "enviando": ft.Icons.
 COLOR_DESTINATARIO = {"pendiente": estilo.GRIS, "enviando": estilo.AZUL, "enviado": estilo.VERDE,
                       "fallido": estilo.ROJO, "sin_whatsapp": estilo.AMBAR}
 COLOR_TELEFONO = {"listo": estilo.VERDE, "sin_autorizar": estilo.AMBAR, "offline": estilo.ROJO,
-                  "sin_conexion": estilo.GRIS}
+                  "sin_conexion": estilo.GRIS, "conectando": estilo.AZUL, "sin_vincular": estilo.AMBAR,
+                  "necesita_clave": estilo.AMBAR, "sesion_cerrada": estilo.ROJO, "suspendida": estilo.ROJO,
+                  "falla": estilo.ROJO}
+# Tipo de cuenta: color e ícono propios para reconocerlas de un vistazo
+COLOR_TIPO = {"android": "#16A34A", "wa_qr": "#0F766E", "telegram": "#0088CC"}
+ICONO_TIPO = {"android": ft.Icons.SMARTPHONE, "wa_qr": ft.Icons.QR_CODE_2, "telegram": ft.Icons.SEND}
 # Estado de un teléfono dentro de un envío (Motor.telefonos)
 COLOR_TRABAJO = {"iniciando": estilo.AZUL, "enviando": estilo.VERDE, "pausa": estilo.CIAN,
                  "descanso": estilo.VIOLETA, "esperando": estilo.AMBAR, "pausado": estilo.AMBAR,
@@ -33,8 +39,15 @@ def insignia_campana(estado, motor_estado=None):
     return estilo.insignia(texto, COLOR_CAMPANA.get(estado, estilo.GRIS), ICONO_CAMPANA.get(estado))
 
 
-def insignia_destinatario(estado):
-    return estilo.insignia(ESTADOS_DESTINATARIO.get(estado, estado), COLOR_DESTINATARIO.get(estado, estilo.GRIS))
+def insignia_destinatario(estado, canal="whatsapp"):
+    return estilo.insignia(estado_visible(estado, canal), COLOR_DESTINATARIO.get(estado, estilo.GRIS))
+
+
+def insignia_tipo(tipo, tam=11):
+    """«Android», «WhatsApp QR» o «Telegram», con su color."""
+    tipo = tipo or "android"
+    return estilo.insignia(config.TIPOS_CUENTA.get(tipo, config.TIPOS_CUENTA["android"])["corto"],
+                           COLOR_TIPO.get(tipo, estilo.GRIS), ICONO_TIPO.get(tipo), tam)
 
 
 def barra_conteo(conteo, alto=8):
@@ -53,10 +66,11 @@ def barra_conteo(conteo, alto=8):
                         height=alto)
 
 
-def leyenda_conteo(conteo, tam=12):
+def leyenda_conteo(conteo, tam=12, canal="whatsapp"):
     piezas = []
+    sin_cuenta = estado_visible("sin_whatsapp", canal).lower()
     for clave, texto, color in (("enviado", "enviados", estilo.VERDE), ("fallido", "no enviados", estilo.ROJO),
-                                ("sin_whatsapp", "sin WhatsApp", estilo.AMBAR),
+                                ("sin_whatsapp", sin_cuenta, estilo.AMBAR),
                                 ("pendiente", "pendientes", estilo.GRIS)):
         n = conteo.get(clave, 0) + (conteo.get("enviando", 0) if clave == "pendiente" else 0)
         if n or clave in ("enviado", "pendiente"):

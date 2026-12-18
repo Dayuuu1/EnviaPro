@@ -88,7 +88,40 @@ CREATE TABLE IF NOT EXISTS registro (
     texto      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_registro ON registro (campana_id, id);
+CREATE TABLE IF NOT EXISTS respuestas (
+    id          INTEGER PRIMARY KEY,
+    telefono_id INTEGER,                    -- la cuenta que recibió la respuesta
+    numero      TEXT NOT NULL,
+    texto       TEXT NOT NULL,
+    fecha       TEXT NOT NULL,
+    campana_id  INTEGER,                    -- la campaña del último mensaje que se le envió
+    baja        INTEGER NOT NULL DEFAULT 0  -- 1 si pidió no recibir más mensajes
+);
+CREATE INDEX IF NOT EXISTS ix_respuestas ON respuestas (numero, fecha);
+CREATE TABLE IF NOT EXISTS contactos_tg (
+    usuario     INTEGER PRIMARY KEY,        -- id de la persona en Telegram (para reconocer su respuesta)
+    numero      TEXT NOT NULL,
+    telefono_id INTEGER
+);
 """
+
+# Columnas que se agregaron después de la primera versión: (tabla, columna, definición). Se agregan solas al abrir
+# una base anterior, sin tocar sus datos.
+COLUMNAS_NUEVAS = (
+    ("telefonos", "tipo", "TEXT NOT NULL DEFAULT 'android'"),      # android | wa_qr | telegram
+    ("telefonos", "cuenta", "TEXT DEFAULT ''"),                    # número o usuario de la cuenta vinculada
+    ("telefonos", "sesion", "TEXT DEFAULT ''"),                    # archivo de la sesión vinculada con QR
+    ("telefonos", "restricciones", "INTEGER NOT NULL DEFAULT 0"),  # restricciones seguidas (alargan la espera)
+    ("telefonos", "limite_propio", "INTEGER"),                     # límite diario propio de esta cuenta
+    ("campanas", "canal", "TEXT NOT NULL DEFAULT 'whatsapp'"),     # whatsapp | telegram
+    ("destinatarios", "respuesta", "TEXT DEFAULT ''"),             # lo último que respondió
+    ("destinatarios", "respondio", "TEXT"),                        # cuándo respondió
+    ("destinatarios", "mensaje_id", "TEXT DEFAULT ''"),            # id del mensaje (cuentas vinculadas con QR)
+    ("destinatarios", "leido", "TEXT"),                            # cuándo lo leyó (si la cuenta lo informa)
+)
+INDICES_NUEVOS = (
+    "CREATE INDEX IF NOT EXISTS ix_destinatarios_numero ON destinatarios (numero, estado)",
+)
 
 ESTADOS_FINALES = ("enviado", "fallido", "sin_whatsapp")
 
@@ -104,7 +137,17 @@ class BaseDatos:
             self._con.execute("PRAGMA journal_mode=WAL")
             self._con.execute("PRAGMA foreign_keys=ON")
             self._con.executescript(ESQUEMA)
+            self._migrar()
             self._con.commit()
+
+    def _migrar(self):
+        """Agrega las columnas que faltan en una base creada por una versión anterior."""
+        for tabla, columna, definicion in COLUMNAS_NUEVAS:
+            existentes = {f[1] for f in self._con.execute(f"PRAGMA table_info({tabla})")}
+            if columna not in existentes:
+                self._con.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}")
+        for sql in INDICES_NUEVOS:
+            self._con.execute(sql)
 
     def cerrar(self):
         with self._candado:
@@ -164,8 +207,14 @@ class BaseDatos:
 
     # ── Teléfonos ──
 
-    def telefonos(self):
-        return self._q("SELECT * FROM telefonos ORDER BY id")
+    def telefonos(self, tipo=None, canal=None):
+        """Las cuentas registradas; con `tipo` o `canal`, solo las de ese tipo o canal."""
+        filas = self._q("SELECT * FROM telefonos ORDER BY id")
+        if tipo:
+            filas = [t for t in filas if (t.get("tipo") or "android") == tipo]
+        if canal:
+            filas = [t for t in filas if config.canal_de(t.get("tipo")) == canal]
+        return filas
 
     def telefono(self, telefono_id):
         return self._uno("SELECT * FROM telefonos WHERE id=?", (telefono_id,))
@@ -183,7 +232,8 @@ class BaseDatos:
     def guardar_telefono(self, datos):
         """Crea o actualiza (si trae id). Devuelve el id."""
         campos = ("nombre", "modelo", "hw", "usb", "ip", "boton_x", "boton_y", "calentamiento_desde",
-                  "restringido_en", "restringido_detalle", "activo")
+                  "restringido_en", "restringido_detalle", "activo", "tipo", "cuenta", "sesion", "restricciones",
+                  "limite_propio")
         valores = {k: datos[k] for k in campos if k in datos}
         if datos.get("id"):
             if valores:
@@ -215,9 +265,11 @@ class BaseDatos:
         return fh_texto(momento)
 
     def enviados_desde(self, telefono_id, momento):
+        """Los mensajes de la cuenta desde `momento`. Las consultas a números sin la app también cuentan: para
+        WhatsApp o Telegram, buscar muchos números que no existen se parece a lo que hace un robot."""
         args = (telefono_id, self._desde(momento))
-        return (self._valor("SELECT COUNT(*) FROM destinatarios WHERE estado='enviado' AND telefono_id=? AND hora>=?",
-                            args) +
+        return (self._valor("SELECT COUNT(*) FROM destinatarios WHERE estado IN ('enviado', 'sin_whatsapp') AND "
+                            "telefono_id=? AND hora>=?", args) +
                 self._valor("SELECT COUNT(*) FROM sueltos WHERE telefono_id=? AND hora>=?", args))
 
     def enviados_hoy(self, telefono_id, momento=None):
@@ -230,8 +282,8 @@ class BaseDatos:
     def primero_de_la_ultima_hora(self, telefono_id, momento=None):
         """La hora del mensaje más antiguo de la última hora (para saber cuándo se libera un cupo)."""
         desde = self._desde((momento or ahora()) - timedelta(hours=1))
-        horas = [self._valor("SELECT MIN(hora) FROM destinatarios WHERE estado='enviado' AND telefono_id=? AND "
-                             "hora>=?", (telefono_id, desde), None),
+        horas = [self._valor("SELECT MIN(hora) FROM destinatarios WHERE estado IN ('enviado', 'sin_whatsapp') AND "
+                             "telefono_id=? AND hora>=?", (telefono_id, desde), None),
                  self._valor("SELECT MIN(hora) FROM sueltos WHERE telefono_id=? AND hora>=?", (telefono_id, desde),
                              None)]
         horas = [h for h in horas if h]
@@ -269,6 +321,86 @@ class BaseDatos:
         todos |= {f["numero"] for f in self._q("SELECT DISTINCT numero FROM sueltos WHERE hora>=?", (desde,))}
         return set(numeros) & todos
 
+    def contactado(self, numero, dias=60):
+        """True si se le envió algo a `numero` en los últimos `dias` días (solo se guardan las respuestas de quienes
+        recibieron un mensaje: lo demás son chats personales de la cuenta)."""
+        desde = fh_texto(ahora() - timedelta(days=dias))
+        return bool(self._valor("SELECT COUNT(*) FROM destinatarios WHERE numero=? AND estado='enviado' AND hora>=?",
+                                (numero, desde)) or
+                    self._valor("SELECT COUNT(*) FROM sueltos WHERE numero=? AND hora>=?", (numero, desde)))
+
+    # ── Respuestas ──
+
+    def registrar_respuesta(self, telefono_id, numero, texto, baja=False):
+        """Guarda la respuesta de un destinatario y la une al último mensaje que se le envió. Devuelve la fila
+        guardada, o None si ya estaba (la misma respuesta leída dos veces en el día)."""
+        texto = (texto or "").strip()[:1000]
+        if not numero or not texto:
+            return None
+        momento = ahora()
+        with self._candado:
+            repetida = self._con.execute("SELECT 1 FROM respuestas WHERE numero=? AND texto=? AND fecha>=?",
+                                         (numero, texto, fh_texto(momento - timedelta(hours=24)))).fetchone()
+            if repetida:
+                return None
+            ultimo = self._con.execute("SELECT id, campana_id FROM destinatarios WHERE numero=? AND estado='enviado' "
+                                       "ORDER BY hora DESC LIMIT 1", (numero,)).fetchone()
+            campana_id = ultimo["campana_id"] if ultimo else None
+            if ultimo:
+                self._con.execute("UPDATE destinatarios SET respuesta=?, respondio=? WHERE id=?",
+                                  (texto[:300], fh_texto(momento), ultimo["id"]))
+            cursor = self._con.execute("INSERT INTO respuestas (telefono_id, numero, texto, fecha, campana_id, baja) "
+                                       "VALUES (?, ?, ?, ?, ?, ?)", (telefono_id, numero, texto, fh_texto(momento),
+                                                                     campana_id, int(bool(baja))))
+            self._con.commit()
+        return {"id": cursor.lastrowid, "telefono_id": telefono_id, "numero": numero, "texto": texto,
+                "fecha": fh_texto(momento), "campana_id": campana_id, "baja": int(bool(baja))}
+
+    def respuestas(self, limite=300, campana_id=None, buscar=None):
+        sql, args = "SELECT * FROM respuestas WHERE 1=1", []
+        if campana_id is not None:
+            sql += " AND campana_id=?"
+            args.append(campana_id)
+        if buscar:
+            sql += " AND (numero LIKE ? OR texto LIKE ?)"
+            args += [f"%{buscar}%", f"%{buscar}%"]
+        return self._q(sql + " ORDER BY id DESC LIMIT ?", (*args, limite))
+
+    def total_respuestas(self):
+        return self._valor("SELECT COUNT(*) FROM respuestas")
+
+    def respuestas_desde(self, momento, telefono_id=None, solo_bajas=False):
+        sql, args = "SELECT COUNT(*) FROM respuestas WHERE fecha>=?", [fh_texto(momento)]
+        if telefono_id is not None:
+            sql += " AND telefono_id=?"
+            args.append(telefono_id)
+        if solo_bajas:
+            sql += " AND baja=1"
+        return self._valor(sql, args)
+
+    def bajas_de_campana(self, campana_id):
+        """Cuántas personas de la campaña respondieron pidiendo no recibir más mensajes."""
+        return self._valor("SELECT COUNT(DISTINCT numero) FROM respuestas WHERE campana_id=? AND baja=1",
+                           (campana_id,))
+
+    def dar_de_baja(self, numero, motivo=""):
+        """Pasa el número a «No contactar» y lo saca de la cola de todas las campañas. Devuelve cuántos mensajes
+        pendientes se quitaron."""
+        self.excluir([numero], motivo)
+        cursor = self._x("DELETE FROM destinatarios WHERE numero=? AND estado='pendiente'", (numero,))
+        return cursor.rowcount
+
+    # ── Telegram: de quién es cada respuesta ──
+
+    def guardar_usuario_tg(self, usuario, numero, telefono_id=None):
+        self._x("INSERT INTO contactos_tg (usuario, numero, telefono_id) VALUES (?, ?, ?) ON CONFLICT(usuario) DO "
+                "UPDATE SET numero=excluded.numero, telefono_id=excluded.telefono_id", (int(usuario), numero,
+                                                                                       telefono_id))
+
+    def numero_de_usuario_tg(self, usuario):
+        fila = self._uno("SELECT numero FROM contactos_tg WHERE usuario=?", (int(usuario),))
+        return fila["numero"] if fila else None
+
     # ── Campañas ──
 
     def crear_campana(self, datos, contactos):
@@ -276,12 +408,12 @@ class BaseDatos:
         with self._candado:
             cursor = self._con.execute(
                 "INSERT INTO campanas (nombre, creada, mensaje, saludos, cierres, variar, baja, imagen, modo, "
-                "telefonos) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "telefonos, canal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (datos["nombre"], fh_texto(ahora()), datos["mensaje"],
                  json.dumps(datos.get("saludos") or [], ensure_ascii=False),
                  json.dumps(datos.get("cierres") or [], ensure_ascii=False), int(bool(datos.get("variar", True))),
                  datos.get("baja") or "", datos.get("imagen") or "", datos.get("modo") or "humano",
-                 json.dumps(datos.get("telefonos") or [])))
+                 json.dumps(datos.get("telefonos") or []), datos.get("canal") or "whatsapp"))
             campana_id = cursor.lastrowid
             self._con.executemany(
                 "INSERT OR IGNORE INTO destinatarios (campana_id, orden, numero, nombre) VALUES (?, ?, ?, ?)",
@@ -299,6 +431,7 @@ class BaseDatos:
             except ValueError:
                 fila[clave] = []
         fila["variar"] = bool(fila["variar"])
+        fila["canal"] = fila.get("canal") or "whatsapp"
         return fila
 
     def campana(self, campana_id):
@@ -309,10 +442,12 @@ class BaseDatos:
         conteos = {}
         for f in self._q("SELECT campana_id, estado, COUNT(*) AS n FROM destinatarios GROUP BY campana_id, estado"):
             conteos.setdefault(f["campana_id"], {})[f["estado"]] = f["n"]
+        respuestas = {f["campana_id"]: f["n"] for f in self._q(
+            "SELECT campana_id, COUNT(*) AS n FROM destinatarios WHERE respondio IS NOT NULL GROUP BY campana_id")}
         salida = []
         for fila in filas:
             campana = self._campana(fila)
-            campana["conteo"] = self._completar_conteo(conteos.get(campana["id"], {}))
+            campana["conteo"] = self._completar_conteo(conteos.get(campana["id"], {}), respuestas.get(campana["id"], 0))
             salida.append(campana)
         return salida
 
@@ -341,22 +476,31 @@ class BaseDatos:
         return self._campana(self._uno("SELECT * FROM campanas WHERE estado='enviando' ORDER BY id DESC LIMIT 1"))
 
     @staticmethod
-    def _completar_conteo(conteo):
+    def _completar_conteo(conteo, respuestas=0):
         conteo = {k: conteo.get(k, 0) for k in ("pendiente", "enviando", "enviado", "fallido", "sin_whatsapp")}
         conteo["total"] = sum(conteo.values())
         conteo["procesados"] = conteo["enviado"] + conteo["fallido"] + conteo["sin_whatsapp"]
+        conteo["respuestas"] = respuestas
+        conteo.setdefault("leidos", 0)
         return conteo
 
     def conteo(self, campana_id):
         filas = self._q("SELECT estado, COUNT(*) AS n FROM destinatarios WHERE campana_id=? GROUP BY estado",
                         (campana_id,))
-        return self._completar_conteo({f["estado"]: f["n"] for f in filas})
+        respuestas = self._valor("SELECT COUNT(*) FROM destinatarios WHERE campana_id=? AND respondio IS NOT NULL",
+                                 (campana_id,))
+        conteo = self._completar_conteo({f["estado"]: f["n"] for f in filas}, respuestas)
+        conteo["leidos"] = self._valor("SELECT COUNT(*) FROM destinatarios WHERE campana_id=? AND leido IS NOT NULL",
+                                       (campana_id,))
+        return conteo
 
-    def destinatarios(self, campana_id, estados=None, limite=None, buscar=None):
+    def destinatarios(self, campana_id, estados=None, limite=None, buscar=None, respondieron=False):
         sql, args = "SELECT * FROM destinatarios WHERE campana_id=?", [campana_id]
         if estados:
             sql += f" AND estado IN ({', '.join('?' * len(estados))})"
             args += list(estados)
+        if respondieron:
+            sql += " AND respondio IS NOT NULL"
         if buscar:
             sql += " AND (numero LIKE ? OR nombre LIKE ?)"
             args += [f"%{buscar}%", f"%{buscar}%"]
@@ -377,10 +521,26 @@ class BaseDatos:
             self._con.commit()
             return dict(fila)
 
-    def marcar(self, destinatario_id, estado, telefono_id=None, detalle="", texto=""):
+    def marcar(self, destinatario_id, estado, telefono_id=None, detalle="", texto="", mensaje_id=""):
         self._x("UPDATE destinatarios SET estado=?, telefono_id=COALESCE(?, telefono_id), hora=?, detalle=?, "
-                "texto=? WHERE id=?", (estado, telefono_id, fh_texto(ahora()), detalle[:300], texto,
-                                        destinatario_id))
+                "texto=?, mensaje_id=? WHERE id=?", (estado, telefono_id, fh_texto(ahora()), detalle[:300], texto,
+                                                     str(mensaje_id or ""), destinatario_id))
+
+    def marcar_leidos(self, telefono_id, mensaje_ids):
+        """WhatsApp avisó que se leyeron estos mensajes (cuentas vinculadas con QR). Devuelve cuántos cambiaron."""
+        ids = [str(i) for i in mensaje_ids if i]
+        if not ids:
+            return 0
+        cursor = self._x(f"UPDATE destinatarios SET leido=? WHERE telefono_id=? AND leido IS NULL AND mensaje_id IN "
+                         f"({', '.join('?' * len(ids))})", (fh_texto(ahora()), telefono_id, *ids))
+        return cursor.rowcount
+
+    def marcar_leido_numero(self, telefono_id, numero):
+        """Telegram avisó que `numero` leyó el chat: se marca el último mensaje que le envió esa cuenta."""
+        cursor = self._x("UPDATE destinatarios SET leido=? WHERE id=(SELECT id FROM destinatarios WHERE telefono_id=? "
+                         "AND numero=? AND estado='enviado' AND leido IS NULL ORDER BY hora DESC LIMIT 1)",
+                         (fh_texto(ahora()), telefono_id, numero))
+        return cursor.rowcount
 
     def devolver(self, destinatario_id):
         """El destinatario vuelve a la cola (se detuvo antes de enviar o el teléfono se desconectó)."""

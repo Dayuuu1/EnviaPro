@@ -561,7 +561,7 @@ def test_telefonos(app, db, telefonos, monkeypatch):
 # ── No contactar ──
 
 def test_no_contactar(app, db):
-    app.ir("contactos")
+    app.ir("contactos", pestana="bajas")
     v = app.secciones["contactos"]
     assert len(v.tabla.lista.controls) == 1
     v._agregar()

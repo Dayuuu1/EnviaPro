@@ -4,6 +4,8 @@
     $env:ENVIAPRO_WEB = "8570"; .venv\\Scripts\\python.exe src\\main.py   # servidor web local (pruebas)
 
 Solo puede haber una copia abierta por equipo: dos a la vez se pelearían por los mismos teléfonos.
+Si la ventana no llega a abrirse (casi siempre porque Windows bloqueó un archivo sin firma digital), se explica por qué
+con un mensaje en lugar de cerrarse sin decir nada.
 """
 
 import os
@@ -19,6 +21,7 @@ ASSETS = os.path.join(sys._MEIPASS, "assets") if getattr(sys, "frozen", False) a
 PUERTO_WEB = os.environ.get("ENVIAPRO_WEB")
 MUTEX = "EnviaPro-Abierto"
 _mutex = []
+_ventana = {"abierta": False, "proceso": None}
 
 
 def _ya_abierto():
@@ -44,7 +47,40 @@ def _area_de_trabajo():
         return None
 
 
+def _vigilar_ventana():
+    """Guarda el proceso de la ventana (el cliente de Flet) para saber con qué código terminó si se cierra sola."""
+    try:
+        import flet_desktop
+    except ImportError:
+        return
+    original = getattr(flet_desktop, "open_flet_view_async", None)
+    if original is None:
+        return
+
+    async def abrir(*args, **kwargs):
+        resultado = await original(*args, **kwargs)
+        _ventana["proceso"] = resultado[0]
+        return resultado
+
+    flet_desktop.open_flet_view_async = abrir
+
+
+def _avisar_que_no_abrio(codigo=None, error=None):
+    """La ventana no llegó a abrirse: lo anota en eventos.log y explica a la persona qué hacer."""
+    from nucleo import sistema
+    estado = sistema.estado_control_inteligente()
+    try:
+        sistema.preparar_registro().error("La ventana no se abrió (código %s, Control inteligente: %s): %s",
+                                          sistema.codigo_visible(codigo), estado, error or "-")
+    except OSError:
+        pass
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, sistema.mensaje_ventana_bloqueada(codigo, estado), "EnvíaPro",
+                                     0x10 | 0x10000)  # MB_ICONERROR | MB_SETFOREGROUND
+
+
 async def main(page: ft.Page):
+    _ventana["abierta"] = True
     from interfaz.app import App
     if not page.web:
         area = _area_de_trabajo() if os.name == "nt" else None
@@ -77,4 +113,12 @@ if __name__ == "__main__":
         os.environ["FLET_FORCE_WEB_SERVER"] = "1"
         ft.run(main, port=int(PUERTO_WEB), view=None, assets_dir=ASSETS, no_cdn=True)
     else:
-        ft.run(main, assets_dir=ASSETS, view=ft.AppView.FLET_APP_HIDDEN)
+        _vigilar_ventana()
+        try:
+            ft.run(main, assets_dir=ASSETS, view=ft.AppView.FLET_APP_HIDDEN)
+        except OSError as error:                 # Windows no dejó lanzar la ventana
+            _avisar_que_no_abrio(getattr(error, "winerror", None), error)
+            sys.exit(1)
+        if not _ventana["abierta"]:              # la ventana se cerró sola antes de conectarse
+            _avisar_que_no_abrio(getattr(_ventana["proceso"], "returncode", None))
+            sys.exit(1)

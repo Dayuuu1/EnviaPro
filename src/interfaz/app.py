@@ -1,8 +1,11 @@
 """Aplicación: arranque, navegación, servicios comunes (diálogos, avisos, archivos) y el puente con el motor.
 
 - Primer arranque: asistente (ADB, conectar el teléfono, WhatsApp y teclado, protección).
-- Un ciclo de fondo consulta los teléfonos cada pocos segundos (conectados, desconectados, nuevos).
-- El motor de envío trabaja en hilos; sus avisos llegan aquí y se pasan al bucle de Flet con `despachar`.
+- Un ciclo de fondo consulta los teléfonos cada pocos segundos (conectados, desconectados, nuevos) y, cada tanto,
+  lee las respuestas que muestran sus notificaciones (para la baja automática).
+- Las cuentas vinculadas con QR (WhatsApp y Telegram) se reconectan solas al abrir el programa.
+- El motor de envío y las sesiones trabajan en hilos; sus avisos llegan aquí y se pasan al bucle de Flet con
+  `despachar`.
 - Si el programa se cerró a mitad de un envío, al abrirlo se ofrece continuar la campaña donde quedó.
 """
 
@@ -11,7 +14,6 @@ import logging
 import os
 import threading
 import time
-from logging.handlers import RotatingFileHandler
 
 import flet as ft
 
@@ -20,7 +22,9 @@ from nucleo.adb import Adb
 from nucleo.basedatos import BaseDatos
 from nucleo.campanas import Motor
 from nucleo.dispositivos import Dispositivos
-from nucleo.utils import abrir_con_sistema, duracion, fh_desde, plural
+from nucleo.sesiones import Sesiones
+from nucleo.sistema import preparar_registro
+from nucleo.utils import abrir_con_sistema, duracion, fh_desde, numero_visible, plural
 
 from . import estilo
 from .estilo import Marca, accion, actualizar, boton, secundario
@@ -32,36 +36,30 @@ log = logging.getLogger("enviapro")
 SECCIONES = [
     ("inicio", "Inicio", ft.Icons.SPACE_DASHBOARD_OUTLINED, ft.Icons.SPACE_DASHBOARD, ""),
     ("campanas", "Campañas", ft.Icons.CAMPAIGN_OUTLINED, ft.Icons.CAMPAIGN, "Envíos"),
-    ("telefonos", "Teléfonos", ft.Icons.PHONE_ANDROID_OUTLINED, ft.Icons.PHONE_ANDROID, "Envíos"),
-    ("contactos", "No contactar", ft.Icons.PERSON_OFF_OUTLINED, ft.Icons.PERSON_OFF, "Envíos"),
+    ("telefonos", "Cuentas", ft.Icons.DEVICES_OUTLINED, ft.Icons.DEVICES, "Envíos"),
+    ("contactos", "Respuestas y bajas", ft.Icons.REPLY_ALL_OUTLINED, ft.Icons.REPLY_ALL, "Envíos"),
     ("ajustes", "Ajustes", ft.Icons.SETTINGS_OUTLINED, ft.Icons.SETTINGS, "Sistema"),
 ]
 ANCHO_LATERAL = 236
 CICLO_SEGUNDOS = 6
-
-
-def _registro_de_eventos():
-    os.makedirs(config.DATOS_DIR, exist_ok=True)
-    raiz = logging.getLogger("enviapro")
-    if not raiz.handlers:
-        manejador = RotatingFileHandler(config.REGISTRO_PATH, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
-        manejador.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-        raiz.addHandler(manejador)
-        raiz.setLevel(logging.INFO)
+RESPUESTAS_CADA = 15             # ciclos (~90 s) entre lecturas de las notificaciones de los teléfonos
 
 
 class App:
     def __init__(self, page: ft.Page, db=None, adb=None):
-        _registro_de_eventos()
+        preparar_registro()
         self.page = page
         self.db = db or BaseDatos()
         self.ajustes = self.db.ajustes()
+        fabrica_sesiones = None
         if adb is None and os.environ.get("ENVIAPRO_SIMULAR"):          # solo para desarrollar y demostrar
-            from nucleo.simulador import AdbSimulado
+            from nucleo.simulador import AdbSimulado, SesionSimulada
             adb = AdbSimulado()
+            fabrica_sesiones = SesionSimulada
         self.adb = adb or Adb(herramientas.buscar("adb", self.ajustes.get("adb")))
         self.scrcpy = herramientas.buscar("scrcpy", self.ajustes.get("scrcpy"))
-        self.dispositivos = Dispositivos(self.db, self.adb)
+        self.sesiones = Sesiones(self.db, self._evento_motor, fabrica=fabrica_sesiones)
+        self.dispositivos = Dispositivos(self.db, self.adb, self.sesiones)
         self.motor = Motor(self.db, self.dispositivos, self._evento_motor)
         self.vista = None                   # "bienvenida" | "principal"
         self.seccion = "inicio"
@@ -105,6 +103,7 @@ class App:
     async def iniciar(self):
         self.db.devolver_en_curso()
         self.db.limpiar_registro()
+        self.en_segundo_plano(self.sesiones.iniciar_todas, None, lambda e: log.warning("Sesiones: %s", e))
         if not self.ajustes.get("configurado"):
             from .bienvenida import Bienvenida
             self.vista = "bienvenida"
@@ -249,7 +248,7 @@ class App:
             self._oyentes.remove(funcion)
 
     def _evento_motor(self, tipo, datos=None):
-        """Llega desde los hilos de envío."""
+        """Llega desde los hilos de envío y de las sesiones vinculadas con QR."""
         self.despachar(self._aplicar_evento, tipo, datos)
 
     def _aplicar_evento(self, tipo, datos):
@@ -262,17 +261,90 @@ class App:
             self.shell.actualizar_envio()
         if tipo == "estado":
             self._arrancar_animacion()
+        if tipo == "sesion":
+            self._al_cambiar_sesion(datos or {})
+        if tipo == "respuesta":
+            self._avisar_respuesta(datos or {})
         if tipo == "restringido":
-            self.dialogo("WhatsApp restringió una cuenta", ft.Column([
-                ft.Text(f"La cuenta de «{datos['telefono']}» fue restringida por WhatsApp:", size=13.5),
-                estilo.aviso_caja(datos.get("detalle") or "Sin detalle", estilo.ROJO, ft.Icons.BLOCK),
-                secundario("Ese teléfono queda fuera de los envíos por 24 horas. Una restricción suele durar de "
-                           "horas a días; si se repite puede volverse permanente. Cuando vuelvas a enviar con él, "
-                           "usa el nivel «Muy seguro» y menos números por día.", 12.5),
-            ], tight=True, spacing=12), [boton("Entendido", on_click=accion(self.cerrar_dialogo), tipo="primario")],
-                icono=ft.Icons.GPP_BAD_OUTLINED, color_icono=estilo.ROJO, ancho=480)
+            self._avisar_restriccion(datos or {})
+        if tipo == "lista_dudosa":
+            self._avisar_lista_dudosa(datos or {})
         if tipo == "fin":
             self._avisar_fin(datos)
+
+    def _al_cambiar_sesion(self, datos):
+        """Una cuenta vinculada cambió de estado: se actualizan las vistas (el QR nuevo solo le importa a su
+        diálogo, que ya lo recibió)."""
+        if datos.get("qr") or datos.get("codigo"):
+            return
+        self._al_cambiar_telefonos(None)
+        cuenta = self.db.telefono(datos.get("id")) or {}
+        if datos.get("estado") == "cerrada" and cuenta.get("cuenta"):
+            self.aviso(f"Se cerró la sesión de «{cuenta.get('nombre', '')}». Vuelve a vincularla con el QR en "
+                       "Cuentas.", "aviso", "Ver", lambda: self.ir("telefonos"), duracion=10000)
+
+    def _avisar_respuesta(self, datos):
+        quien = numero_visible(datos.get("numero", ""))
+        corto = " ".join((datos.get("texto") or "").split())[:60]
+        if datos.get("baja") and datos.get("excluido"):
+            self.aviso(f"{quien} pidió no recibir más mensajes («{corto}»): pasó a «No contactar».", "info", "Ver",
+                       lambda: self.ir("contactos", pestana="respuestas"), duracion=6000)
+        else:
+            self.aviso(f"{quien} respondió: «{corto}»", "info", "Ver",
+                       lambda: self.ir("contactos", pestana="respuestas"), duracion=6000)
+        for clave in ("contactos", "inicio"):
+            vista = self.seccion_viva(clave)
+            if vista is not None and hasattr(vista, "refrescar"):
+                vista.refrescar()
+
+    def _avisar_restriccion(self, datos):
+        plataforma = datos.get("plataforma") or "WhatsApp"
+        hasta = datos.get("hasta")
+        veces = datos.get("veces") or 1
+        cuando = f"hasta el {hasta:%d/%m a las %H:%M}" if hasta else "por un tiempo"
+        consejo = ("Es la primera restricción de esta cuenta en el último mes." if veces <= 1 else
+                   f"Es su restricción número {veces} en poco tiempo: cada vez queda fuera más días. Si se repite, "
+                   f"{plataforma} puede suspender el número para siempre.")
+        self._al_cambiar_telefonos(None)
+        self.dialogo(f"{plataforma} restringió una cuenta", ft.Column([
+            ft.Text(f"La cuenta «{datos.get('telefono', '')}» fue restringida por {plataforma}:", size=13.5),
+            estilo.aviso_caja(datos.get("detalle") or "Sin detalle", estilo.ROJO, ft.Icons.BLOCK),
+            secundario(f"Queda fuera de los envíos {cuando} y, al volver, calentará desde cero (pocos mensajes al día "
+                       f"al principio). {consejo}", 12.5),
+            secundario("Lo que más causa restricciones: escribir a personas que no te conocen, listas viejas o "
+                       "compradas y mensajes sin forma de darse de baja. Revisa tu lista antes de seguir.", 12.5),
+        ], tight=True, spacing=12), [boton("Entendido", on_click=accion(self.cerrar_dialogo), tipo="primario")],
+            icono=ft.Icons.GPP_BAD_OUTLINED, color_icono=estilo.ROJO, ancho=500)
+
+    def _avisar_lista_dudosa(self, datos):
+        plataforma = datos.get("plataforma") or "WhatsApp"
+        cid = datos.get("campana_id")
+
+        def seguir():
+            self.cerrar_dialogo()
+            self.motor.reanudar()
+
+        def detener():
+            self.cerrar_dialogo()
+            self.motor.detener("lista_dudosa")
+
+        def revisar():
+            self.cerrar_dialogo()
+            if cid:
+                self.ver_campana(cid)
+        self.dialogo("Muchos números no tienen " + plataforma, ft.Column([
+            ft.Text(f"De los primeros {datos.get('intentos', 0)} números, {datos.get('sin_cuenta', 0)} "
+                    f"({datos.get('porcentaje', 0)} %) no tienen {plataforma}. El envío quedó en pausa.", size=13.5),
+            secundario("Una lista así suele ser vieja, comprada o escrita con errores. Escribir a muchos números que no "
+                       "existen y a personas que no te conocen es justo lo que lleva a los bloqueos.", 12.5),
+            estilo.aviso_caja("Lo recomendable: detén el envío, revisa de dónde salió la lista y quita los números "
+                              "dudosos. Si confías en ella, puedes seguir (no se volverá a avisar en este envío).",
+                              estilo.AMBAR, ft.Icons.FACT_CHECK_OUTLINED, 12),
+        ], tight=True, spacing=12), [
+            boton("Seguir de todas formas", on_click=accion(seguir), tipo="fantasma"),
+            boton("Ver la campaña", on_click=accion(revisar)),
+            boton("Detener el envío", ft.Icons.STOP, accion(detener), "peligro"),
+        ], icono=ft.Icons.PLAYLIST_REMOVE, color_icono=estilo.AMBAR, ancho=520)
 
     def _avisar_fin(self, datos):
         """Al terminar: un resumen claro, un sonido y la ventana al frente (el envío pudo durar horas)."""
@@ -290,7 +362,7 @@ class App:
                 pass
         if datos["estado"] != "terminada":
             textos = {"detenida": ("Envío detenido.", "info"),
-                      "pausada": ("Ningún teléfono pudo continuar; quedaron números pendientes.", "aviso")}
+                      "pausada": ("Ninguna cuenta pudo continuar; quedaron números pendientes.", "aviso")}
             texto, nivel = textos.get(datos["estado"], ("Envío finalizado.", "info"))
             self.aviso(f"{texto} {conteo['enviado']} enviados.", nivel, "Ver", lambda: self.ver_campana(cid),
                        duracion=8000)
@@ -308,12 +380,17 @@ class App:
         def ver():
             self.cerrar_dialogo()
             self.ver_campana(cid)
+        sin_cuenta = reportes.estado_visible("sin_whatsapp", campana.get("canal")).lower()
+        baja = ("Quien responda «NO» (o pida la baja) pasa solo a «No contactar»."
+                if self.ajustes.get("baja_auto", True) else
+                "Si alguien responde pidiendo no recibir más mensajes, agrégalo a «No contactar».")
         self.dialogo("¡Campaña terminada!", ft.Column([
             ft.Text(f"«{campana.get('nombre', '')}» llegó al final. {duro}", size=13.5),
             ft.Row([cifra(conteo["enviado"], "enviados", estilo.VERDE),
                     cifra(conteo["fallido"], "no enviados", estilo.ROJO),
-                    cifra(conteo["sin_whatsapp"], "sin WhatsApp", estilo.AMBAR)], spacing=10),
-            secundario("Si alguien responde pidiendo no recibir más mensajes, agrégalo a «No contactar».", 12),
+                    cifra(conteo["sin_whatsapp"], sin_cuenta, estilo.AMBAR),
+                    cifra(conteo.get("respuestas", 0), "respondieron", estilo.AZUL)], spacing=10),
+            secundario(baja, 12),
         ], spacing=14, tight=True), [boton("Cerrar", on_click=accion(self.cerrar_dialogo), tipo="fantasma"),
                                      boton("Ver resultados", ft.Icons.INSIGHTS, accion(ver), "primario")],
             icono=ft.Icons.TASK_ALT, color_icono=estilo.VERDE, ancho=480)
@@ -377,13 +454,29 @@ class App:
     # ── Ciclo de fondo ──
 
     async def _ciclo(self):
+        vuelta = 0
         while not self._cerrando:
             try:
                 if self.adb.ruta:
                     self.refrescar_telefonos()
+                vuelta += 1
+                if vuelta % RESPUESTAS_CADA == 0:
+                    self.leer_respuestas()
             except Exception:
                 log.exception("Ciclo de fondo")
             await asyncio.sleep(CICLO_SEGUNDOS)
+
+    def leer_respuestas(self):
+        """Lee en segundo plano las respuestas que muestran las notificaciones de los teléfonos Android que no están
+        enviando (los que envían las leen solos, y las cuentas QR las reciben al instante)."""
+        if not self.ajustes.get("baja_auto", True) and not self.ajustes.get("baja_activa", True):
+            return
+        ocupados = set(self.motor.telefonos) if self.motor.activo else set()
+
+        def trabajo():
+            for telefono_id, numero, texto_ in self.dispositivos.leer_respuestas(ocupados):
+                self.motor.registrar_respuesta(telefono_id, numero, texto_)
+        self.en_segundo_plano(trabajo, None, lambda e: log.warning("Respuestas: %s", e))
 
     # ── Ventana y teclado ──
 
@@ -407,6 +500,7 @@ class App:
             if self.motor.activo:
                 self.motor.detener("cierre")
                 await asyncio.to_thread(self.motor.esperar_fin, 8)
+            await asyncio.to_thread(self.sesiones.detener_todas)
             self.db.cerrar()
         except Exception:
             log.exception("Cerrar")

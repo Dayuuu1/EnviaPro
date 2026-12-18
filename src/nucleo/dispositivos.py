@@ -7,6 +7,9 @@ une sus conexiones USB y WiFi para que no aparezca dos veces.
 
 Las conexiones WiFi de ADB se pierden al reiniciar la PC o ADB: los teléfonos con IP conocida se vuelven a conectar
 solos (como el «Conectar todos por WiFi» del programa anterior, pero sin pulsarlo).
+
+Las cuentas vinculadas con QR (WhatsApp y Telegram) no usan ADB: su estado lo da su sesión (`sesiones.Sesiones`).
+Aquí se ven todas juntas, porque para una campaña todas son «cuentas que envían».
 """
 
 import os
@@ -16,7 +19,8 @@ import time
 from dataclasses import dataclass
 
 from . import config
-from .whatsapp import ADBKB_IME, ADBKB_PKG
+from .utils import ahora, fh_texto
+from .whatsapp import ADBKB_IME, ADBKB_PKG, leer_notificaciones
 
 PUERTO_WIFI = 5555
 REINTENTO_WIFI = 40            # segundos entre intentos de reconectar solo a un mismo teléfono
@@ -27,7 +31,18 @@ ESTADOS = {
     "sin_autorizar": "Falta autorizar en el teléfono",
     "offline": "Sin respuesta",
     "sin_conexion": "Desconectado",
+    # Cuentas vinculadas con QR
+    "conectando": "Conectando…",
+    "sin_vincular": "Falta vincular: escanea el QR",
+    "necesita_clave": "Falta la contraseña de dos pasos",
+    "sesion_cerrada": "Sesión cerrada: vuelve a vincularla",
+    "suspendida": "Cuenta suspendida",
+    "falla": "No se pudo iniciar",
 }
+# Estado de la sesión → estado de la cuenta
+_DE_SESION = {"conectada": "listo", "iniciando": "conectando", "desconectada": "conectando",
+              "esperando_qr": "sin_vincular", "necesita_clave": "necesita_clave", "cerrada": "sesion_cerrada",
+              "baneada": "suspendida", "sin_modulo": "falla", "error": "falla", "apagada": "sin_conexion"}
 
 
 @dataclass
@@ -43,7 +58,13 @@ class Estado:
 
     @property
     def texto(self):
-        return f"{ESTADOS[self.clave]} por {self.via}" if self.listo else ESTADOS[self.clave]
+        if not self.listo:
+            return ESTADOS[self.clave]
+        return f"Conectada por {self.via}" if self.tipo != "android" else f"{ESTADOS[self.clave]} por {self.via}"
+
+    @property
+    def tipo(self):
+        return self.telefono.get("tipo") or "android"
 
 
 def serial_wifi(telefono):
@@ -62,9 +83,10 @@ def _sin_respuesta(quien, destino):
 
 
 class Dispositivos:
-    def __init__(self, db, adb):
+    def __init__(self, db, adb, sesiones=None):
         self.db = db
         self.adb = adb
+        self.sesiones = sesiones           # cuentas vinculadas con QR (puede no haber)
         self.conectados = {}               # serial -> estado según `adb devices`
         self._candado = threading.Lock()
         self._ultimo_intento = {}          # telefono_id -> momento del último intento de reconexión
@@ -74,7 +96,7 @@ class Dispositivos:
     def refrescar(self, registrar=True, avisar=None, reconectar=False):
         """Consulta `adb devices`, registra los teléfonos nuevos y devuelve el estado de todos. Con `reconectar`,
         además vuelve a conectar por WiFi a los registrados que se hayan desconectado."""
-        if not self.adb.disponible:
+        if self.adb is None or not self.adb.disponible:
             self.conectados = {}
             return self.estados()
         with self._candado:
@@ -93,7 +115,7 @@ class Dispositivos:
         segundos y solo si responden en la red (así un teléfono apagado no demora nada). True si se conectó alguno."""
         momento = time.monotonic()
         pendientes = []
-        for telefono in self.db.telefonos():
+        for telefono in self.db.telefonos(tipo="android"):
             if not telefono.get("ip") or not telefono.get("activo", 1) or self.estado(telefono).listo:
                 continue
             ultimo = self._ultimo_intento.get(telefono["id"])
@@ -143,8 +165,10 @@ class Dispositivos:
             if telefono:
                 self.db.guardar_telefono({"id": telefono["id"], **datos})
             else:
+                if self.db.ajuste("calentar_nuevos", True):
+                    datos["calentamiento_desde"] = fh_texto(ahora())     # empieza con pocos mensajes al día
                 self.db.guardar_telefono({"nombre": self.db.nombre_libre(modelo), "modelo": modelo, "hw": hw,
-                                          **datos})
+                                          "tipo": "android", **datos})
                 if avisar:
                     avisar(f"Nuevo teléfono detectado: {modelo}")
 
@@ -157,6 +181,12 @@ class Dispositivos:
         return next((s for s in candidatos if self.conectados[s] == "device"), candidatos[0] if candidatos else None)
 
     def estado(self, telefono):
+        tipo = telefono.get("tipo") or "android"
+        if tipo != "android":
+            via = "Telegram" if tipo == "telegram" else "QR"
+            sesion = self.sesiones.sesion(telefono["id"]) if self.sesiones else None
+            clave = _DE_SESION.get(sesion.estado, "sin_conexion") if sesion else "sin_conexion"
+            return Estado(telefono, f"sesion:{telefono['id']}" if clave == "listo" else None, via, clave)
         wifi = self._wifi(telefono)
         if wifi and self.conectados.get(wifi) == "device":
             return Estado(telefono, wifi, "WiFi", "listo")
@@ -168,11 +198,32 @@ class Dispositivos:
                 return Estado(telefono, None, "USB" if serial == telefono.get("usb") else "WiFi", clave)
         return Estado(telefono, None, "", "sin_conexion")
 
-    def estados(self):
-        return [self.estado(t) for t in self.db.telefonos()]
+    def estados(self, canal=None):
+        return [self.estado(t) for t in self.db.telefonos(canal=canal)]
 
-    def listos(self):
-        return [e for e in self.estados() if e.listo]
+    def listos(self, canal=None):
+        """Las cuentas listas para enviar; con `canal`, solo las de WhatsApp o las de Telegram."""
+        return [e for e in self.estados(canal) if e.listo]
+
+    def en_linea(self, telefono, serial):
+        """True si la cuenta sigue respondiendo (el teléfono por ADB o la sesión vinculada)."""
+        if (telefono.get("tipo") or "android") != "android":
+            return bool(self.sesiones and self.sesiones.listo(telefono["id"]))
+        return self.adb.en_linea(serial) if self.adb is not None else True
+
+    def leer_respuestas(self, ocupados=()):
+        """Las respuestas que muestran las notificaciones de los teléfonos Android conectados (sin tocar su
+        pantalla): [(telefono_id, número, texto)]. `ocupados`: teléfonos que ya las leen mientras envían."""
+        if self.adb is None or not self.adb.disponible:
+            return []
+        paquete = config.WA_APPS.get(self.db.ajuste("wa_app"), config.WA_APPS["business"])[1]
+        salida = []
+        for e in self.listos("whatsapp"):
+            if e.tipo != "android" or e.telefono["id"] in ocupados:
+                continue
+            salida += [(e.telefono["id"], numero, texto)
+                       for numero, texto in leer_notificaciones(self.adb, e.serial, paquete)]
+        return salida
 
     def serial_de(self, telefono_id):
         telefono = self.db.telefono(telefono_id)
@@ -223,7 +274,8 @@ class Dispositivos:
 
     def conectar_todos(self):
         """Conecta por WiFi a todos los registrados que no estén conectados. Devuelve [(nombre, ok, texto)]."""
-        pendientes = [e.telefono for e in self.estados() if not e.listo and e.telefono.get("ip")]
+        pendientes = [e.telefono for e in self.estados()
+                      if e.tipo == "android" and not e.listo and e.telefono.get("ip")]
         resultados = []
 
         def uno(telefono):

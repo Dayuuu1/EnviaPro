@@ -1,22 +1,23 @@
-"""Detalle de una campaña: avance en vivo, controles del envío, cada teléfono trabajando, la actividad y la lista
-de destinatarios con su resultado."""
+"""Detalle de una campaña: avance en vivo, controles del envío, cada cuenta trabajando (teléfonos Android y cuentas
+vinculadas con QR), la actividad y la lista de destinatarios con su resultado y lo que respondieron."""
 
 import asyncio
 
 import flet as ft
 
 from nucleo import config, mensajes, proteccion, reportes
-from nucleo.reportes import ESTADOS_DESTINATARIO
-from nucleo.utils import ahora, duracion, fh_corta, fh_desde, fh_relativa, nombre_archivo, numero_visible, plural
+from nucleo.reportes import estado_visible
+from nucleo.utils import ahora, duracion, fh_desde, fh_relativa, nombre_archivo, numero_visible, plural
 
 from . import estilo
-from .componentes import (COLOR_TRABAJO, ICONO_TRABAJO, PASOS_ENVIO, Cuenta, Escribiendo, Pulso, barra_conteo,
-                          burbuja, fondo_chat, insignia_campana, insignia_destinatario, leyenda_conteo, pasos_envio)
+from .componentes import (COLOR_TRABAJO, ICONO_TIPO, ICONO_TRABAJO, PASOS_ENVIO, Cuenta, Escribiendo, Pulso,
+                          barra_conteo, burbuja, fondo_chat, insignia_campana, insignia_destinatario, insignia_tipo,
+                          leyenda_conteo, pasos_envio)
 from .estilo import Marca, Tabla, accion, actualizar, boton, campo, con_evento, secundario, tarea, tarjeta
 
 FILTROS = [("todos", "Todos", None), ("pendiente", "Pendientes", ("pendiente", "enviando")),
            ("enviado", "Enviados", ("enviado",)), ("fallido", "No enviados", ("fallido",)),
-           ("sin_whatsapp", "Sin WhatsApp", ("sin_whatsapp",))]
+           ("sin_whatsapp", "Sin WhatsApp", ("sin_whatsapp",)), ("respondieron", "Respondieron", None)]
 LIMITE_FILAS = 400
 COLOR_NIVEL = {"ok": estilo.VERDE, "aviso": estilo.AMBAR, "error": estilo.ROJO, "info": estilo.GRIS}
 ICONO_NIVEL = {"ok": ft.Icons.CHECK_CIRCLE_OUTLINE, "aviso": ft.Icons.WARNING_AMBER_ROUNDED,
@@ -24,13 +25,14 @@ ICONO_NIVEL = {"ok": ft.Icons.CHECK_CIRCLE_OUTLINE, "aviso": ft.Icons.WARNING_AM
 
 
 class TarjetaEnvio:
-    """Un teléfono durante el envío: en qué paso va, a quién le escribe, cuánto falta de la pausa, cómo salió el
+    """Una cuenta durante el envío: en qué paso va, a quién le escribe, cuánto falta de la pausa, cómo salió el
     último mensaje y su avance de hoy. Se actualiza con los avisos del motor; las animaciones, con el reloj."""
 
     ANCHO = 340
 
-    def __init__(self, tid):
+    def __init__(self, tid, canal="whatsapp"):
         self.tid = tid
+        self.canal = canal or "whatsapp"
         self.t = {}
         self.color = estilo.VERDE
         self.avatar_icono = ft.Icon(ft.Icons.PHONE_ANDROID, size=20, color="#FFFFFF")
@@ -74,14 +76,16 @@ class TarjetaEnvio:
             color = estilo.VERDE
         self.color = color
         trabajando = clave in ("iniciando", "enviando", "pausa")
+        tipo = t.get("tipo") or "android"
         self.avatar.bgcolor = color
         self.avatar_icono.name = ICONO_TRABAJO.get(clave, ft.Icons.PHONE_ANDROID) if not trabajando \
-            else ft.Icons.PHONE_ANDROID
+            else ICONO_TIPO.get(tipo, ft.Icons.PHONE_ANDROID)
         self.vivo.visible = trabajando
         self.vivo.bgcolor = color
         self.nombre.value = t.get("nombre", "")
-        self.via.content = estilo.insignia(f"Por {t.get('via') or 'USB'}", estilo.GRIS,
-                                           ft.Icons.WIFI if t.get("via") == "WiFi" else ft.Icons.USB, 11)
+        self.via.content = (estilo.insignia(f"Por {t.get('via') or 'USB'}", estilo.GRIS,
+                                            ft.Icons.WIFI if t.get("via") == "WiFi" else ft.Icons.USB, 11)
+                            if tipo == "android" else insignia_tipo(tipo))
         textos_estado = {"iniciando": "Preparando", "enviando": "Enviando", "pausa": "Pausa de protección",
                          "descanso": "Descanso", "esperando": "En espera", "pausado": "En pausa",
                          "fuera": "Fuera del envío", "restringido": "Restringido", "terminado": "Terminó"}
@@ -92,7 +96,7 @@ class TarjetaEnvio:
         self.pasos.visible = con_pasos
 
         destino = t.get("destino") or "el siguiente número"
-        accion_, detalle_, indicador = self._actividad(clave, paso, destino, t.get("texto") or "", color)
+        accion_, detalle_, indicador = self._actividad(clave, paso, destino, t.get("texto") or "", color, tipo)
         self.accion.value, self.detalle.value = accion_, detalle_
         self.indicador.content = indicador
 
@@ -100,7 +104,8 @@ class TarjetaEnvio:
         if ultimo:
             iconos = {"enviado": (ft.Icons.CHECK_CIRCLE, estilo.VERDE, "Enviado a"),
                       "fallido": (ft.Icons.ERROR, estilo.ROJO, "No se envió a"),
-                      "sin_whatsapp": (ft.Icons.PHONELINK_OFF, estilo.AMBAR, "Sin WhatsApp:")}
+                      "sin_whatsapp": (ft.Icons.PHONELINK_OFF, estilo.AMBAR,
+                                       estado_visible("sin_whatsapp", self.canal) + ":")}
             icono, color_u, texto_u = iconos.get(ultimo["estado"], iconos["fallido"])
             self.ultimo.controls = [ft.Icon(icono, size=15, color=color_u),
                                     ft.Text(f"{texto_u} {ultimo['a']}", size=12, expand=True, max_lines=1,
@@ -117,11 +122,14 @@ class TarjetaEnvio:
         self.barra.value = min(1, hoy / limite)
         self.barra.color = color
 
-    def _actividad(self, clave, paso, destino, texto_, color):
+    def _actividad(self, clave, paso, destino, texto_, color, tipo="android"):
         def icono(nombre, color_=None):
             return estilo.icono_caja(nombre, color_ or color, 40, radio=20)
         self.girando.color = color
         self.escribiendo = Escribiendo(color)
+        app_ = config.CANALES[self.canal]["nombre"]
+        if tipo != "android":
+            return self._actividad_vinculada(clave, paso, destino, texto_, app_, icono)
         if clave == "iniciando":
             return "Preparando el teléfono", "Revisa WhatsApp y activa el teclado ADB", self.girando
         if clave == "pausa":
@@ -141,6 +149,31 @@ class TarjetaEnvio:
             return "En pausa", "Pulsa «Reanudar» para seguir", icono(ft.Icons.PAUSE)
         if clave == "terminado":
             return "Terminó su parte", "Ya no quedan números para este teléfono", icono(ft.Icons.DONE_ALL)
+        if clave == "restringido":
+            return "Cuenta restringida", texto_, icono(ft.Icons.GPP_BAD_OUTLINED)
+        return "Salió del envío", texto_, icono(ft.Icons.LINK_OFF)
+
+    def _actividad_vinculada(self, clave, paso, destino, texto_, app_, icono):
+        """Lo mismo para una cuenta vinculada con QR: no hay pantalla, el envío va directo por la conexión."""
+        if clave == "iniciando":
+            return "Preparando la cuenta", f"Comprueba que la sesión de {app_} siga conectada", self.girando
+        if clave == "pausa":
+            return (f"Siguiente: {destino}", "Pausa de protección entre un mensaje y otro", self.cuenta.control)
+        if clave == "enviando":
+            if paso == "escribiendo":
+                return (f"Escribiendo a {destino}", "Se ve «escribiendo…» en su chat unos segundos",
+                        self.escribiendo.control)
+            if paso == "enviando":
+                return "Enviando…", f"Por la conexión de {app_}", self.girando
+            if paso == "enviado":
+                return f"¡Enviado a {destino}!", "Sigue con el próximo número", icono(ft.Icons.DONE_ALL, estilo.VERDE)
+            return f"Buscando a {destino}", f"Comprueba que el número tenga {app_}", self.girando
+        if clave in ("descanso", "esperando"):
+            return ("Descanso de protección" if clave == "descanso" else "En espera"), texto_, self.cuenta.control
+        if clave == "pausado":
+            return "En pausa", "Pulsa «Reanudar» para seguir", icono(ft.Icons.PAUSE)
+        if clave == "terminado":
+            return "Terminó su parte", "Ya no quedan números para esta cuenta", icono(ft.Icons.DONE_ALL)
         if clave == "restringido":
             return "Cuenta restringida", texto_, icono(ft.Icons.GPP_BAD_OUTLINED)
         return "Salió del envío", texto_, icono(ft.Icons.LINK_OFF)
@@ -199,13 +232,16 @@ class DetalleCampana:
             "fallido": estilo.kpi("No enviados", 0, ft.Icons.ERROR_OUTLINE, estilo.ROJO),
             "sin_whatsapp": estilo.kpi("Sin WhatsApp", 0, ft.Icons.PHONELINK_OFF, estilo.AMBAR),
             "pendiente": estilo.kpi("Pendientes", 0, ft.Icons.HOURGLASS_EMPTY, estilo.GRIS),
+            "respuestas": estilo.kpi("Respondieron", 0, ft.Icons.REPLY, estilo.AZUL),
         }
+        # Título del KPI «Sin WhatsApp», que cambia a «Sin Telegram» según el canal de la campaña.
+        self._titulo_sin_cuenta = self.kpis["sin_whatsapp"].content.controls[0].controls[0]
         self.mensaje = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO)
-        # Teléfonos trabajando
+        # Cuentas trabajando
         self.telefonos = ft.Row(spacing=14, wrap=True, run_spacing=14)
         self.tarjetas = {}           # telefono_id -> TarjetaEnvio
         self.panel_telefonos = ft.Container(ft.Column([
-            ft.Row([ft.Text("Teléfonos enviando", size=15, weight=ft.FontWeight.W_700), ft.Container(expand=True),
+            ft.Row([ft.Text("Cuentas enviando", size=15, weight=ft.FontWeight.W_700), ft.Container(expand=True),
                     secundario("Cada uno toma el siguiente número en cuanto termina el suyo.", 12)]),
             self.telefonos], spacing=10), visible=False)
         # Destinatarios y actividad
@@ -213,8 +249,8 @@ class DetalleCampana:
         self.buscar = campo(None, pista="Buscar número o nombre", icono=ft.Icons.SEARCH, ancho=260,
                             on_change=con_evento(lambda e: self._pintar_tabla()))
         self.nota_tabla = secundario("", 12)
-        self.tabla = Tabla([("Número", 150), ("Nombre", None), ("Estado", 120), ("Teléfono", 130),
-                            ("Hora", 110), ("Detalle", 240)], alto_fila=44,
+        self.tabla = Tabla([("Número", 150), ("Nombre", None), ("Estado", 120), ("Cuenta", 130),
+                            ("Hora", 110), ("Detalle o respuesta", 260)], alto_fila=44,
                            vacio=estilo.estado_vacio(ft.Icons.FILTER_LIST_OFF, "Nada por aquí",
                                                      "No hay destinatarios con este filtro.", alto=220))
         self.actividad = ft.ListView(spacing=0, expand=True)
@@ -226,15 +262,15 @@ class DetalleCampana:
             ft.Row([ft.Column([ft.Row([ft.Container(self.titulo, expand=True), self.insignia], spacing=12),
                                self.subtitulo], spacing=2, expand=True),
                     estilo.zona(self.zonas, "controles", self.controles)], spacing=16),
+            estilo.zona(self.zonas, "resumen", ft.Row(list(self.kpis.values()), spacing=12)),
             ft.Row([
-                estilo.zona(self.zonas, "resumen", tarjeta(ft.Column([
+                tarjeta(ft.Column([
                     ft.Row([self.pulso.control, self.porcentaje,
                             ft.Column([self.avance_texto, self.restante], spacing=2, expand=True)], spacing=16),
                     self.barra, self.leyenda,
-                    ft.Row(list(self.kpis.values()), spacing=12),
-                ], spacing=12), expand=True)),
+                ], spacing=12), expand=True),
                 tarjeta(ft.Column([ft.Text("Así llega (un ejemplo)", size=14, weight=ft.FontWeight.W_700),
-                                   fondo_chat(self.mensaje, alto=200)], spacing=10), width=380),
+                                   fondo_chat(self.mensaje, alto=170)], spacing=10), width=380),
             ], spacing=16, vertical_alignment=ft.CrossAxisAlignment.START),
             estilo.zona(self.zonas, "telefonos", self.panel_telefonos),
             ft.Row([estilo.zona(self.zonas, "registro", self.selector_pestana), ft.Container(expand=True),
@@ -244,6 +280,10 @@ class DetalleCampana:
             padding=ft.Padding.symmetric(horizontal=28, vertical=20), expand=True)
         app.escuchar_motor(self._evento)
         app.animar("detalle", self._animar)
+
+    @property
+    def canal(self):
+        return (self.campana or {}).get("canal") or "whatsapp"
 
     # ── Ciclo de vida ──
 
@@ -281,6 +321,9 @@ class DetalleCampana:
             self._tabla_luego()
         elif tipo == "registro":
             self._agregar_actividad(datos, arriba=True)
+        elif tipo == "respuesta":
+            self._pintar_resumen()
+            self._tabla_luego()
         elif tipo in ("estado", "fin"):
             self.refrescar()
 
@@ -308,7 +351,7 @@ class DetalleCampana:
         c = self.campana
         self.titulo.value = c["nombre"]
         forma = "Imagen con texto" if c["imagen"] else config.MODOS.get(c["modo"], (c["modo"],))[0]
-        partes = [f"Creada {fh_relativa(c['creada'])}", forma]
+        partes = [f"Creada {fh_relativa(c['creada'])}", config.CANALES[self.canal]["nombre"], forma]
         if c["iniciada"]:
             partes.append(f"empezó {fh_relativa(c['iniciada'])}")
         if c["terminada"]:
@@ -353,7 +396,8 @@ class DetalleCampana:
             menu.append(ft.PopupMenuItem(content="Reintentar no enviados", icon=ft.Icons.REPLAY,
                                          on_click=accion(self._reintentar)))
         if conteo["sin_whatsapp"]:
-            menu.append(ft.PopupMenuItem(content="Pasar «sin WhatsApp» a No contactar",
+            menu.append(ft.PopupMenuItem(content=f"Pasar «{estado_visible('sin_whatsapp', self.canal).lower()}» "
+                                                 "a No contactar",
                                          icon=ft.Icons.PERSON_OFF_OUTLINED, on_click=accion(self._excluir_sin_wa)))
         menu += [ft.PopupMenuItem(),
                  ft.PopupMenuItem(content="Eliminar campaña", icon=ft.Icons.DELETE_OUTLINE,
@@ -382,10 +426,18 @@ class DetalleCampana:
         else:
             self.restante.value = ""
         self.barra.content = barra_conteo(conteo, 10)
-        self.leyenda.controls = [leyenda_conteo(conteo, 12.5)]
+        self.leyenda.controls = [leyenda_conteo(conteo, 12.5, self.canal)]
+        if conteo["leidos"]:
+            self.leyenda.controls.append(ft.Row([ft.Icon(ft.Icons.DONE_ALL, size=14, color="#53BDEB"),
+                                                 secundario(f"{conteo['leidos']:,} leídos", 12.5)], spacing=4))
+        self._titulo_sin_cuenta.value = estado_visible("sin_whatsapp", self.canal)
         for clave, control in self.kpis.items():
             valor = conteo[clave] + (conteo["enviando"] if clave == "pendiente" else 0)
-            estilo.fijar_kpi(control, f"{valor:,}")
+            detalle = None
+            if clave == "respuestas":
+                bajas = self.app.db.bajas_de_campana(self.campana_id)
+                detalle = f"{plural(bajas, 'pidió', 'pidieron')} la baja" if bajas else ""
+            estilo.fijar_kpi(control, f"{valor:,}", detalle)
         self.insignia.content = insignia_campana(self.campana["estado"] if not self._en_curso() else "enviando",
                                                  self.app.motor.estado if self._en_curso() else None)
         actualizar(self.porcentaje, self.avance_texto, self.restante, self.barra, self.leyenda, self.insignia,
@@ -420,14 +472,14 @@ class DetalleCampana:
         else:
             for tid, t in list(motor.telefonos.items()):
                 if tid not in self.tarjetas:
-                    self.tarjetas[tid] = TarjetaEnvio(tid)
+                    self.tarjetas[tid] = TarjetaEnvio(tid, self.canal)
                 self.tarjetas[tid].pintar(dict(t))
             self.telefonos.controls = [self.tarjetas[tid].control for tid in motor.telefonos if tid in self.tarjetas]
         self._pintar_pulso()
         actualizar(self.panel_telefonos)
 
     def _pintar_telefono(self, tid):
-        """Un aviso del motor sobre un teléfono: solo se repinta su tarjeta."""
+        """Un aviso del motor sobre una cuenta: solo se repinta su tarjeta."""
         t = self.app.motor.telefonos.get(tid)
         tarjeta_ = self.tarjetas.get(tid)
         if t is None or tarjeta_ is None or not self.panel_telefonos.visible:
@@ -452,7 +504,10 @@ class DetalleCampana:
                                            "actividad": ft.Icons.HISTORY})
         self.buscar.visible = self.pestana == "destinatarios"
         if self.pestana == "destinatarios":
-            self.chips.controls = [estilo.chip(t, k == self.filtro, accion(self._filtrar, k)) for k, t, _ in FILTROS]
+            textos = {"sin_whatsapp": estado_visible("sin_whatsapp", self.canal),
+                      "respondieron": f"Respondieron ({conteo['respuestas']:,})"}
+            self.chips.controls = [estilo.chip(textos.get(k, t), k == self.filtro, accion(self._filtrar, k))
+                                   for k, t, _ in FILTROS]
             self.cuerpo_pestana.content = ft.Column([ft.Row([self.chips, ft.Container(expand=True), self.nota_tabla]),
                                                      self.tabla.control], spacing=10, expand=True)
             self._pintar_tabla()
@@ -474,21 +529,38 @@ class DetalleCampana:
             return
         estados = next(e for k, _, e in FILTROS if k == self.filtro)
         texto_ = (self.buscar.value or "").strip()
-        filas = self.app.db.destinatarios(self.campana_id, estados, LIMITE_FILAS + 1, texto_ or None)
+        filas = self.app.db.destinatarios(self.campana_id, estados, LIMITE_FILAS + 1, texto_ or None,
+                                          respondieron=self.filtro == "respondieron")
         nombres = {t["id"]: t["nombre"] for t in self.app.db.telefonos()}
         self.nota_tabla.value = (f"Se muestran los primeros {LIMITE_FILAS}. Usa «Exportar» para verlos todos."
                                  if len(filas) > LIMITE_FILAS else "")
         self.tabla.filas([(d["id"], [
             ft.Text(numero_visible(d["numero"]), size=13, selectable=True),
             estilo.celda_texto(d["nombre"]),
-            insignia_destinatario(d["estado"]),
+            self._estado_fila(d),
             estilo.celda_texto(nombres.get(d["telefono_id"], "") if d["estado"] != "pendiente" else "",
                                secundario_=True),
             estilo.celda_texto(fh_relativa(d["hora"]) if d["hora"] else "", 12.5, secundario_=True),
-            ft.Text(d["detalle"] or "", size=12, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1,
-                    overflow=ft.TextOverflow.ELLIPSIS, tooltip=d["detalle"] or None),
+            self._detalle_fila(d),
         ]) for d in filas[:LIMITE_FILAS]])
         actualizar(self.nota_tabla)
+
+    def _estado_fila(self, d):
+        insignia = insignia_destinatario(d["estado"], self.canal)
+        if d.get("leido") and d["estado"] == "enviado":
+            return ft.Row([insignia, ft.Icon(ft.Icons.DONE_ALL, size=15, color="#53BDEB", tooltip="Leído")],
+                          spacing=4, tight=True)
+        return insignia
+
+    @staticmethod
+    def _detalle_fila(d):
+        """El detalle del envío o, si la persona respondió, su respuesta (lo más útil de ver)."""
+        if d.get("respuesta"):
+            return ft.Row([ft.Icon(ft.Icons.REPLY, size=14, color=estilo.AZUL),
+                           ft.Text(d["respuesta"], size=12, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                                   expand=True, tooltip=d["respuesta"], selectable=True)], spacing=4)
+        return ft.Text(d["detalle"] or "", size=12, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1,
+                       overflow=ft.TextOverflow.ELLIPSIS, tooltip=d["detalle"] or None)
 
     def _pintar_actividad(self):
         self.actividad.controls = []
@@ -527,10 +599,11 @@ class DetalleCampana:
 
     def _iniciar(self):
         app = self.app
-        listos = [e for e in app.dispositivos.listos() if not proteccion.restringido(e.telefono)]
+        listos = [e for e in app.dispositivos.listos(self.canal) if not proteccion.restringido(e.telefono)]
         if not listos:
-            app.aviso("No hay teléfonos conectados y disponibles. Conecta uno en «Teléfonos».", "aviso",
-                      "Ir a Teléfonos", lambda: app.ir("telefonos"), duracion=7000)
+            app.aviso(f"No hay cuentas de {config.CANALES[self.canal]['nombre']} conectadas y disponibles. "
+                      "Revísalas en «Cuentas».", "aviso", "Ir a Cuentas", lambda: app.ir("telefonos"),
+                      duracion=7000)
             return
         if len(listos) == 1:
             self._arrancar([listos[0].telefono["id"]])
@@ -544,19 +617,21 @@ class DetalleCampana:
 
         def aceptar():
             if not elegidos:
-                app.aviso("Elige al menos un teléfono.", "aviso")
+                app.aviso("Elige al menos una cuenta.", "aviso")
                 return
             app.cerrar_dialogo()
             self._arrancar(sorted(elegidos))
         conteo = app.db.conteo(self.campana_id)
-        app.dialogo("¿Con qué teléfonos?", ft.Column([
+        app.dialogo("¿Con qué cuentas?", ft.Column([
             secundario(f"Quedan {plural(conteo['pendiente'], 'número pendiente', 'números pendientes')}. Se reparten "
-                       "entre los teléfonos elegidos.", 12.5),
-            *[ft.Checkbox(label=f"{e.telefono['nombre']} ({e.via})", value=e.telefono["id"] in elegidos,
+                       "entre las cuentas elegidas.", 12.5),
+            *[ft.Checkbox(label=f"{e.telefono['nombre']} "
+                                f"({e.via if e.tipo == 'android' else config.TIPOS_CUENTA[e.tipo]['corto']})",
+                          value=e.telefono["id"] in elegidos,
                           on_change=con_evento(lambda ev, t=e.telefono["id"]: marcar(t, ev.control.value)))
               for e in listos]], spacing=6, tight=True),
             [boton("Cancelar", on_click=accion(app.cerrar_dialogo), tipo="fantasma"),
-             boton("Iniciar envío", ft.Icons.SEND, accion(aceptar), "primario")], icono=ft.Icons.PHONE_ANDROID)
+             boton("Iniciar envío", ft.Icons.SEND, accion(aceptar), "primario")], icono=ft.Icons.DEVICES)
 
     def _arrancar(self, telefono_ids):
         try:
@@ -596,11 +671,12 @@ class DetalleCampana:
         conteo = self.app.db.conteo(self.campana_id)
         self.app.confirmar("¿Reintentar los no enviados?",
                            f"{plural(conteo['fallido'], 'número', 'números')} volverán a la cola. Los que no tienen "
-                           "WhatsApp no se reintentan.", "Reintentar", si, peligro=False, icono=ft.Icons.REPLAY)
+                           f"{config.CANALES[self.canal]['nombre']} no se reintentan.", "Reintentar", si,
+                           peligro=False, icono=ft.Icons.REPLAY)
 
     def _excluir_sin_wa(self):
         numeros_ = [d["numero"] for d in self.app.db.destinatarios(self.campana_id, ("sin_whatsapp",))]
-        n = self.app.db.excluir(numeros_, f"Sin WhatsApp ({self.campana['nombre']})")
+        n = self.app.db.excluir(numeros_, f"{estado_visible('sin_whatsapp', self.canal)} ({self.campana['nombre']})")
         self.app.aviso(f"{plural(n, 'número agregado', 'números agregados')} a «No contactar».", "ok")
 
     async def _exportar(self):

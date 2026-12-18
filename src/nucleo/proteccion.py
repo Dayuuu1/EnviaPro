@@ -1,15 +1,15 @@
-"""Protección contra bloqueos de WhatsApp.
+"""Protección contra bloqueos de WhatsApp y Telegram.
 
-WhatsApp restringe o suspende las cuentas que envían como un robot: muchos mensajes iguales, a un ritmo
-constante, a gente que no las tiene guardadas, y sobre todo cuando muchos destinatarios las bloquean o las
+WhatsApp (y Telegram) restringen o suspenden las cuentas que envían como un robot: muchos mensajes iguales, a un
+ritmo constante, a gente que no las tiene guardadas, y sobre todo cuando muchos destinatarios las bloquean o las
 reportan. Aquí se calculan los frenos que imitan a una persona:
 
 - Pausa al azar entre mensajes, con el chat abierto (como quien lee antes de escribir).
 - Descansos largos cada cierta cantidad de mensajes.
-- Límite por hora y por día para cada teléfono.
-- Calentamiento: un número nuevo empieza con pocos mensajes al día y sube poco a poco.
+- Límite por hora y por día para cada cuenta (o uno propio para una cuenta en particular).
+- Calentamiento: una cuenta nueva empieza con pocos mensajes al día y sube poco a poco.
 - Horario: no se envía de noche (ni los domingos, si así se elige).
-- Tras una restricción, el teléfono queda fuera de los envíos por un tiempo.
+- Tras una restricción, la cuenta queda fuera de los envíos (más tiempo si se repite) y luego calienta de nuevo.
 """
 
 import random
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from . import config
-from .utils import ahora, decimal, duracion, entero, fh_desde, hora_desde
+from .utils import ahora, decimal, duracion, entero, fh_desde, fh_texto, hora_desde
 
 
 def parametros_nivel(nivel):
@@ -108,9 +108,9 @@ class Reglas:
 
 
 def limite_del_telefono(reglas, telefono, momento=None):
-    """El límite diario del teléfono: el del nivel, o menos si está en calentamiento."""
+    """El límite diario de la cuenta: el del nivel (o su límite propio), o menos si está en calentamiento."""
     momento = momento or ahora()
-    limite = reglas.limite_dia
+    limite = (entero(telefono.get("limite_propio"), 0, 0) if telefono else 0) or reglas.limite_dia
     desde = fh_desde(telefono.get("calentamiento_desde")) if telefono else None
     if desde:
         dias = (momento.date() - desde.date()).days
@@ -125,13 +125,40 @@ def dia_calentamiento(telefono, momento=None):
     if not desde:
         return None
     dia = ((momento or ahora()).date() - desde.date()).days + 1
-    return (dia, config.CALENTAMIENTO_DIAS) if dia <= config.CALENTAMIENTO_DIAS else None
+    return (max(1, dia), config.CALENTAMIENTO_DIAS) if dia <= config.CALENTAMIENTO_DIAS else None
+
+
+def horas_restriccion(veces):
+    """Cuánto queda fuera una cuenta según cuántas restricciones seguidas lleva (48 h, 4 días, 7 días…)."""
+    tabla = config.RESTRICCION_HORAS
+    return tabla[min(entero(veces, 1, 1), len(tabla)) - 1]
+
+
+def fin_restriccion(telefono):
+    """Cuándo vuelve a enviar una cuenta restringida (None si nunca se restringió)."""
+    marca = fh_desde(telefono.get("restringido_en")) if telefono else None
+    if not marca:
+        return None
+    return marca + timedelta(hours=horas_restriccion(telefono.get("restricciones") or 1))
 
 
 def restringido(telefono, momento=None):
-    """True si WhatsApp restringió la cuenta hace menos de RESTRICCION_HORAS."""
-    marca = fh_desde(telefono.get("restringido_en")) if telefono else None
-    return bool(marca) and (momento or ahora()) - marca < timedelta(hours=config.RESTRICCION_HORAS)
+    """True si la cuenta sigue fuera de los envíos por una restricción."""
+    fin = fin_restriccion(telefono)
+    return bool(fin) and (momento or ahora()) < fin
+
+
+def nueva_restriccion(telefono, detalle="", momento=None):
+    """Lo que se guarda cuando WhatsApp (o Telegram) restringe una cuenta: cuántas restricciones seguidas lleva
+    (vuelve a 1 si la anterior fue hace más de RESTRICCION_MEMORIA_DIAS) y el calentamiento desde cero, que empieza
+    cuando termine la espera."""
+    momento = momento or ahora()
+    anterior = fh_desde((telefono or {}).get("restringido_en"))
+    seguidas = anterior and momento - anterior < timedelta(days=config.RESTRICCION_MEMORIA_DIAS)
+    veces = (entero((telefono or {}).get("restricciones"), 0, 0) if seguidas else 0) + 1
+    fin = momento + timedelta(hours=horas_restriccion(veces))
+    return {"restringido_en": fh_texto(momento), "restringido_detalle": (detalle or "")[:300], "restricciones": veces,
+            "calentamiento_desde": fh_texto(fin)}
 
 
 def ritmo_escritura(ajustes):
@@ -146,8 +173,18 @@ def ritmo_escritura(ajustes):
     return datos["trozo"], datos["velocidad"]
 
 
-def segundos_de_trabajo(ajustes, largo_mensaje=200, imagen=False):
-    """Lo que tarda el teléfono en abrir el chat, escribir y enviar un mensaje, sin la pausa de protección."""
+def segundos_escribiendo(largo_mensaje, rng=None):
+    """Cuánto se muestra «escribiendo…» en las cuentas vinculadas con QR: como alguien que escribe unas 12 letras
+    por segundo, entre 2 y 14 s."""
+    base = min(14.0, max(2.0, largo_mensaje / 12))
+    return base * rng.uniform(0.75, 1.25) if rng else base
+
+
+def segundos_de_trabajo(ajustes, largo_mensaje=200, imagen=False, tipo="android"):
+    """Lo que tarda la cuenta en abrir el chat, escribir y enviar un mensaje, sin la pausa de protección."""
+    if tipo in ("wa_qr", "telegram"):
+        escribir = segundos_escribiendo(largo_mensaje) if ajustes.get("qr_escribiendo", True) else 0
+        return 2 + escribir + (3 if imagen else 0)
     if imagen:
         return 15
     if ajustes.get("modo") != "humano":
@@ -157,12 +194,12 @@ def segundos_de_trabajo(ajustes, largo_mensaje=200, imagen=False):
     return 14 + escribir                           # 14 s: buscar el número, abrir el chat, enviar y comprobar
 
 
-def segundos_por_mensaje(ajustes, largo_mensaje=200, imagen=False):
-    """Cuánto tarda en promedio cada mensaje en un teléfono (trabajo + pausa + descansos repartidos)."""
+def segundos_por_mensaje(ajustes, largo_mensaje=200, imagen=False, tipo="android"):
+    """Cuánto tarda en promedio cada mensaje en una cuenta (trabajo + pausa + descansos repartidos)."""
     reglas = Reglas.desde(ajustes)
     pausa = sum(reglas.espera) / 2
     descanso = (sum(reglas.descanso) / 2 * 60) / max(1, sum(reglas.descanso_cada) / 2)
-    return pausa + segundos_de_trabajo(ajustes, largo_mensaje, imagen) + descanso
+    return pausa + segundos_de_trabajo(ajustes, largo_mensaje, imagen, tipo) + descanso
 
 
 def estimar(n, telefonos, ajustes, largo_mensaje=200, imagen=False, enviados_hoy=None, momento=None):
@@ -175,10 +212,11 @@ def estimar(n, telefonos, ajustes, largo_mensaje=200, imagen=False, enviados_hoy
         return {"segundos": 0, "texto": "—", "capacidad_hoy": 0, "dias": 0, "por_telefono": 0}
     capacidad = sum(max(0, limite_del_telefono(reglas, t, momento) - enviados_hoy.get(t["id"], 0))
                     for t in telefonos)
-    por_mensaje = segundos_por_mensaje(ajustes, largo_mensaje, imagen)
-    por_hora_tel = min(reglas.limite_hora, 3600 / max(1, por_mensaje))
+    por_hora = sum(min(reglas.limite_hora, 3600 / max(1, segundos_por_mensaje(ajustes, largo_mensaje, imagen,
+                                                                              t.get("tipo") or "android")))
+                   for t in telefonos)
     por_telefono = n / len(telefonos)
-    segundos = por_telefono * 3600 / max(0.1, por_hora_tel)
+    segundos = n * 3600 / max(0.1, por_hora)
     capacidad_dia = sum(limite_del_telefono(reglas, t, momento) for t in telefonos)
     dias = 1 if n <= capacidad else 1 + -(-(n - capacidad) // max(1, capacidad_dia))
     texto = duracion(segundos) if dias <= 1 else f"{duracion(segundos)} de envío, repartido en {dias} días"
@@ -215,5 +253,8 @@ def riesgo(ajustes):
     if not reglas.horario:
         puntos += 1
         motivos.append("No hay horario: podría enviar de madrugada.")
+    if not ajustes.get("baja_activa", True):
+        puntos += 1
+        motivos.append("Los mensajes no dicen cómo dejar de recibirlos: quien no puede salir de la lista, reporta.")
     nivel = "bajo" if puntos <= 1 else "medio" if puntos <= 3 else "alto"
     return nivel, motivos

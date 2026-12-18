@@ -5,6 +5,9 @@
 ;   el asistente permite elegir «para todos los usuarios».
 ; - Si el programa está abierto (mutex EnviaPro-Abierto) pide cerrarlo antes de actualizar o desinstalar.
 ; - Al desinstalar NO borra los datos (campañas, teléfonos, lista «No contactar») salvo que se confirme dos veces.
+; - Con /DFirmado (build_windows.ps1 con certificado) firma el instalador y el desinstalador con la herramienta
+;   «firma» que le pasa /Sfirma=... Sin firma, avisa si el «Control inteligente de aplicaciones» de Windows está
+;   activado: ese equipo bloquearía el programa al abrirlo («Imagen incorrecta … 0xc0e90002»).
 
 #ifndef Version
   #define Version "1.0.0"
@@ -64,6 +67,10 @@ AppMutex=EnviaPro-Abierto
 CloseApplications=yes
 RestartApplications=no
 ShowLanguageDialog=no
+#ifdef Firmado
+SignTool=firma
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
@@ -72,7 +79,8 @@ Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 es.TareaEscritorio=Crear un acceso directo en el escritorio
 es.GrupoAccesos=Accesos directos:
 es.AbrirAhora=Abrir EnvíaPro
-es.Consejo=Al abrirlo por primera vez, EnvíaPro descarga las herramientas de Android (ADB) y le guía para conectar su teléfono por cable USB con la «depuración USB» activada.
+es.Consejo=Al abrirlo por primera vez, EnvíaPro le guía para agregar sus cuentas: WhatsApp vinculado con código QR, Telegram o un teléfono Android conectado por cable USB.
+es.ControlInteligente=Este equipo tiene activado el «Control inteligente de aplicaciones» de Windows.%n%nEsta versión de EnvíaPro no tiene firma digital, así que Windows bloqueará partes del programa y la ventana no se abrirá.%n%nPara usarlo aquí, desactívelo en Seguridad de Windows › Control de aplicaciones y navegador › Configuración del Control inteligente de aplicaciones. Puede instalar ahora y desactivarlo después.%n%n¿Desea continuar con la instalación?
 es.BorrarDatos=¿Borrar también los datos de EnvíaPro de este equipo (campañas, teléfonos, lista «No contactar», ajustes y herramientas descargadas)?%n%nElija «No» para conservarlos (recomendado).
 es.BorrarDatos2=Los datos se borrarán de forma definitiva, incluida la lista «No contactar». ¿Desea continuar?
 
@@ -87,13 +95,25 @@ Source: "{#Carpeta}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Icons]
-Name: "{autoprograms}\{#Nombre}"; Filename: "{app}\{#Exe}"; Comment: "Envíos masivos de WhatsApp"
+Name: "{autoprograms}\{#Nombre}"; Filename: "{app}\{#Exe}"; Comment: "Envíos masivos de WhatsApp y Telegram"
 Name: "{autodesktop}\{#Nombre}"; Filename: "{app}\{#Exe}"; Tasks: escritorio
 
 [Run]
 Filename: "{app}\{#Exe}"; Description: "{cm:AbrirAhora}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+#ifndef Firmado
+// 1 = el Control inteligente de aplicaciones bloquea lo que no tiene firma (0 = apagado, 2 = solo evaluando).
+function InitializeSetup(): Boolean;
+var
+  Estado: Cardinal;
+begin
+  Result := True;
+  if RegQueryDWordValue(HKLM64, 'SYSTEM\CurrentControlSet\Control\CI\Policy', 'VerifiedAndReputablePolicyState', Estado) and (Estado = 1) then
+    Result := SuppressibleMsgBox(CustomMessage('ControlInteligente'), mbError, MB_YESNO, IDYES) = IDYES;
+end;
+#endif
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpFinished then

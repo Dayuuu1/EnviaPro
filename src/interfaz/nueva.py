@@ -4,7 +4,8 @@
    repetidos, los de «No contactar» y los que ya recibieron un mensaje hace pocos días.
 2. Mensaje: el texto con {nombre} y variantes, saludos y cierres al azar, texto para darse de baja, imagen
    opcional, vista previa en vivo, revisión de riesgos y un mensaje de prueba.
-3. Teléfonos y protección: qué teléfonos envían, el nivel de protección, la forma de envío y cuánto tardará.
+3. Cuentas y protección: por dónde sale (WhatsApp o Telegram), qué cuentas envían (teléfonos Android y cuentas
+   vinculadas con QR, juntas), el nivel de protección, la forma de envío y cuánto tardará.
 4. Revisar e iniciar.
 """
 
@@ -17,11 +18,11 @@ from nucleo.campanas import preparar_contactos
 from nucleo.utils import ahora, numero_visible, plural
 
 from . import estilo
-from .componentes import aviso_riesgo, burbuja, fondo_chat, medidor_riesgo
+from .componentes import COLOR_TIPO, ICONO_TIPO, aviso_riesgo, burbuja, fondo_chat, medidor_riesgo
 from .estilo import Marca, accion, actualizar, boton, campo, con_evento, secundario, tarea, tarjeta
 
 PASOS = [("Contactos", ft.Icons.CONTACTS_OUTLINED), ("Mensaje", ft.Icons.CHAT_OUTLINED),
-         ("Teléfonos y protección", ft.Icons.SHIELD_OUTLINED), ("Revisar e iniciar", ft.Icons.ROCKET_LAUNCH_OUTLINED)]
+         ("Cuentas y protección", ft.Icons.SHIELD_OUTLINED), ("Revisar e iniciar", ft.Icons.ROCKET_LAUNCH_OUTLINED)]
 MAX_LINEAS_EDITOR = 3000          # con listas más grandes se muestra un resumen en lugar del texto completo
 
 
@@ -72,6 +73,8 @@ class NuevaCampana:
         self.prueba_telefono = estilo.desplegable("Desde", [], ancho=170)
         self.prueba_boton = boton("Enviar prueba", ft.Icons.SEND_OUTLINED, accion(self._enviar_prueba), "tonal")
         # Paso 3
+        canales = {config.canal_de(t.get("tipo")) for t in app.db.telefonos()}
+        self.canal = "telegram" if canales == {"telegram"} else "whatsapp"
         self.elegidos = set()
         self.lista_telefonos = ft.Column(spacing=8)
         self.nivel = None
@@ -143,6 +146,7 @@ class NuevaCampana:
         if c["baja"]:
             self.baja_texto.value = c["baja"]
         self.modo = c["modo"]
+        self.canal = c.get("canal") or "whatsapp"
         if c["imagen"] and os.path.isfile(c["imagen"]):
             self._poner_imagen(c["imagen"])
         destinatarios = self.app.db.destinatarios(campana_id)
@@ -462,12 +466,14 @@ class NuevaCampana:
 
     def _opciones_prueba(self):
         listos = [e for e in self.app.dispositivos.listos()]
-        self.prueba_telefono.options = [ft.DropdownOption(key=str(e.telefono["id"]), text=e.telefono["nombre"])
-                                        for e in listos]
+        self.prueba_telefono.options = [
+            ft.DropdownOption(key=str(e.telefono["id"]), text=e.telefono["nombre"] if e.tipo == "android" else
+                              f"{e.telefono['nombre']} ({config.TIPOS_CUENTA[e.tipo]['corto']})")
+            for e in listos]
         if listos and self.prueba_telefono.value not in [o.key for o in self.prueba_telefono.options]:
             self.prueba_telefono.value = str(listos[0].telefono["id"])
         self.prueba_boton.disabled = not listos
-        self.prueba_boton.tooltip = None if listos else "Conecta un teléfono para enviar una prueba"
+        self.prueba_boton.tooltip = None if listos else "Conecta una cuenta para enviar una prueba"
         actualizar(self.prueba_telefono, self.prueba_boton)
 
     def _enviar_prueba(self):
@@ -479,7 +485,7 @@ class NuevaCampana:
             self.app.aviso("Escribe el mensaje primero.", "aviso")
             return
         if not self.prueba_telefono.value:
-            self.app.aviso("Elige el teléfono que enviará la prueba.", "aviso")
+            self.app.aviso("Elige la cuenta que enviará la prueba.", "aviso")
             return
         saludos, cierres = self._listas()
         texto, _ = mensajes.componer(self.mensaje.value, saludos, cierres, bool(self.variar.value),
@@ -495,25 +501,38 @@ class NuevaCampana:
             self.prueba_boton.content = "Enviar prueba"
             actualizar(self.prueba_boton)
             if error is None:
-                self.app.aviso(f"Prueba enviada a {numero_visible(numero)}. Revisa tu WhatsApp.", "ok")
+                self.app.aviso(f"Prueba enviada a {numero_visible(numero)}. Revisa tu teléfono.", "ok")
             else:
                 self.app.aviso(f"No se pudo enviar la prueba: {error}", "error", duracion=8000)
         self.app.en_segundo_plano(lambda: self.app.motor.enviar_prueba(tid, numero, texto, modo, self.imagen),
                                   lambda _r: terminar(), lambda e: terminar(False, e))
 
-    # ── Paso 3: teléfonos y protección ──
+    # ── Paso 3: cuentas y protección ──
+
+    def _android_elegidos(self):
+        """True si entre las cuentas elegidas hay algún teléfono Android (la forma de envío solo importa ahí)."""
+        return any((t.get("tipo") or "android") == "android" for t in self.app.db.telefonos()
+                   if t["id"] in self.elegidos)
 
     def _paso_telefonos(self):
         self._pintar_telefonos(actualizar_=False)
         self._pintar_proteccion(actualizar_=False)
+        hay_android = self.canal == "whatsapp" and any((t.get("tipo") or "android") == "android"
+                                                       for t in self.app.db.telefonos())
         return ft.Row([
             ft.Column([
-                ft.Row([ft.Text("¿Qué teléfonos enviarán?", size=15, weight=ft.FontWeight.W_700),
+                ft.Row([ft.Text("¿Por dónde se envía?", size=15, weight=ft.FontWeight.W_700),
+                        ft.Container(expand=True),
+                        estilo.segmentos([(k, v["nombre"]) for k, v in config.CANALES.items()], self.canal,
+                                         self._cambiar_canal,
+                                         iconos={"whatsapp": ft.Icons.CHAT, "telegram": ft.Icons.SEND})]),
+                ft.Row([ft.Text("¿Qué cuentas enviarán?", size=15, weight=ft.FontWeight.W_700),
                         ft.Container(expand=True),
                         boton("Conectar todos", ft.Icons.WIFI, accion(self._conectar_todos), "fantasma", alto=32,
-                              disabled=not self.app.adb.disponible)]),
-                secundario("Los números se reparten solos: cada teléfono toma el siguiente en cuanto termina el suyo.",
-                           12.5),
+                              disabled=not self.app.adb.disponible) if hay_android else ft.Container()]),
+                secundario("Los números se reparten solos: cada cuenta toma el siguiente en cuanto termina el suyo."
+                           + (" Puedes combinar teléfonos Android y cuentas vinculadas con QR."
+                              if self.canal == "whatsapp" else ""), 12.5),
                 self.lista_telefonos,
             ], spacing=10, expand=True, scroll=ft.ScrollMode.AUTO),
             ft.Container(ft.Column([tarjeta(self.panel_proteccion), tarjeta(self.estimacion)], spacing=14,
@@ -526,12 +545,20 @@ class NuevaCampana:
         self.app.en_segundo_plano(self.app.dispositivos.conectar_todos,
                                   lambda r: (self.app.refrescar_telefonos(), self._pintar_telefonos()))
 
+    def _cambiar_canal(self, e):
+        self.canal = e.control.selected[0]
+        self.elegidos = set()
+        self._pintar()
+
     def _pintar_telefonos(self, actualizar_=True):
         app = self.app
-        estados = app.dispositivos.estados()
+        plataforma = config.CANALES[self.canal]["nombre"]
+        estados = app.dispositivos.estados(self.canal)
         reglas = proteccion.Reglas.desde(app.ajustes)
         hoy = app.db.enviados_hoy_por_telefono()
-        disponibles = {e.telefono["id"] for e in estados if e.listo and not proteccion.restringido(e.telefono)}
+        disponibles = {e.telefono["id"] for e in estados if e.listo and not proteccion.restringido(e.telefono)
+                       and e.telefono.get("activo", 1)}
+        self.elegidos &= {e.telefono["id"] for e in estados}
         if not self.elegidos:
             self.elegidos = set(disponibles)
         filas = []
@@ -541,16 +568,18 @@ class NuevaCampana:
             limite = proteccion.limite_del_telefono(reglas, t)
             usado = hoy.get(t["id"], 0)
             disponible = t["id"] in disponibles
-            detalle = ("Restringido por WhatsApp (24 h)" if restringido else
+            fin = proteccion.fin_restriccion(t) if restringido else None
+            detalle = (f"Restringida por {plataforma} hasta el {fin:%d/%m %H:%M}" if restringido else
+                       "No se usa para enviar (actívala en Cuentas)" if not t.get("activo", 1) else
                        f"{e.texto} · hoy {usado} de {limite}" if e.listo else e.texto)
             calentando = proteccion.dia_calentamiento(t)
             if calentando and not restringido:
-                detalle += f" · número nuevo (día {calentando[0]})"
+                detalle += f" · calentando (día {calentando[0]})"
             filas.append(ft.Container(ft.Row([
                 ft.Checkbox(value=disponible and t["id"] in self.elegidos, disabled=not disponible,
                             on_change=con_evento(lambda ev, i=t["id"]: self._elegir(i, ev.control.value))),
-                estilo.icono_caja(ft.Icons.PHONE_ANDROID, estilo.ROJO if restringido else
-                                  estilo.VERDE if e.listo else estilo.GRIS, 34),
+                estilo.icono_caja(ICONO_TIPO.get(e.tipo, ft.Icons.PHONE_ANDROID), estilo.ROJO if restringido else
+                                  COLOR_TIPO.get(e.tipo, estilo.VERDE) if e.listo else estilo.GRIS, 34),
                 ft.Column([ft.Text(t["nombre"], size=13.5, weight=ft.FontWeight.W_600),
                            secundario(detalle, 12)], spacing=1, expand=True),
                 ft.Text(f"{max(0, limite - usado)} libres hoy", size=12, weight=ft.FontWeight.W_600,
@@ -558,16 +587,21 @@ class NuevaCampana:
             ], spacing=10), padding=12, border_radius=10, border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                 bgcolor=ft.Colors.SURFACE, opacity=1 if disponible else 0.65))
         if not filas:
-            filas = [estilo.estado_vacio(ft.Icons.PHONE_ANDROID_OUTLINED, "No hay teléfonos registrados",
-                                         "Conecta un teléfono por cable USB. Puedes guardar la campaña y enviarla "
-                                         "después.", [boton("Ir a Teléfonos", ft.Icons.ARROW_FORWARD,
-                                                            accion(app.ir, "telefonos"))], alto=260)]
+            texto_vacio = ("Vincula tu cuenta de Telegram con un código QR en Cuentas. Puedes guardar la campaña y "
+                           "enviarla después." if self.canal == "telegram" else
+                           "Conecta un teléfono Android o vincula tu WhatsApp con un código QR en Cuentas. Puedes "
+                           "guardar la campaña y enviarla después.")
+            filas = [estilo.estado_vacio(ICONO_TIPO["telegram" if self.canal == "telegram" else "android"],
+                                         f"No hay cuentas de {plataforma}", texto_vacio,
+                                         [boton("Ir a Cuentas", ft.Icons.ARROW_FORWARD, accion(app.ir, "telefonos"))],
+                                         alto=260)]
         if estados and not disponibles:
+            falta_adb = not app.adb.disponible and all(e.tipo == "android" for e in estados)
             filas.insert(0, estilo.aviso_caja(
-                "Ningún teléfono está conectado ahora. Puedes «Guardar para después» en el último paso y enviar "
-                "cuando los conectes." if app.adb.disponible else
-                "Falta instalar ADB (Ajustes › Herramientas). Puedes guardar la campaña y enviarla después.",
-                estilo.AMBAR, ft.Icons.INFO_OUTLINE))
+                "Falta instalar ADB (Ajustes › Herramientas). Puedes guardar la campaña y enviarla después."
+                if falta_adb else
+                "Ninguna cuenta está conectada ahora. Puedes «Guardar para después» en el último paso y enviar "
+                "cuando estén listas.", estilo.AMBAR, ft.Icons.INFO_OUTLINE))
         self.lista_telefonos.controls = filas
         self._pintar_estimacion(actualizar_)
         if actualizar_:
@@ -579,6 +613,7 @@ class NuevaCampana:
         else:
             self.elegidos.discard(telefono_id)
         self._pintar_estimacion()
+        self._pintar_proteccion()
 
     def _pintar_proteccion(self, actualizar_=True):
         ajustes = self.app.ajustes
@@ -587,7 +622,10 @@ class NuevaCampana:
         if self.nivel == "personalizado":
             opciones.append(("personalizado", "Personalizada"))
         reglas = proteccion.Reglas.desde(ajustes)
-        riesgo_, motivos = proteccion.riesgo({**ajustes, "modo": self.modo, "variar": bool(self.variar.value)})
+        android = self._android_elegidos()
+        riesgo_, motivos = proteccion.riesgo({**ajustes, "modo": self.modo if android else "humano",
+                                              "variar": bool(self.variar.value),
+                                              "baja_activa": bool(self.baja.value)})
         descripcion = (config.NIVELES[self.nivel]["descripcion"] if self.nivel in config.NIVELES else
                        "Valores elegidos en Ajustes › Protección.")
         horario = (f"De {reglas.inicio:%H:%M} a {reglas.fin:%H:%M}" + ("" if reglas.domingos else ", sin domingos")
@@ -606,15 +644,21 @@ class NuevaCampana:
             dato(ft.Icons.TIMER_OUTLINED, f"Pausa de {reglas.espera[0]} a {reglas.espera[1]} s entre mensajes"),
             dato(ft.Icons.COFFEE_OUTLINED, f"Descanso de {reglas.descanso[0]}-{reglas.descanso[1]} min cada "
                                            f"{reglas.descanso_cada[0]}-{reglas.descanso_cada[1]} mensajes"),
-            dato(ft.Icons.SPEED, f"Hasta {reglas.limite_hora} por hora y {reglas.limite_dia} por día por teléfono"),
+            dato(ft.Icons.SPEED, f"Hasta {reglas.limite_hora} por hora y {reglas.limite_dia} por día por cuenta"),
             dato(ft.Icons.SCHEDULE, horario),
             estilo.separador(),
             ft.Text("Forma de envío", size=13.5, weight=ft.FontWeight.W_600),
-            secundario("Con imagen se usa siempre el modo de compartir." if self.imagen else
-                       config.MODOS[self.modo][1], 12),
-            modos,
-            *[aviso_riesgo("medio", m) for m in motivos[:2]],
         ]
+        if android:
+            self.panel_proteccion.controls += [
+                secundario("Con imagen se usa siempre el modo de compartir." if self.imagen else
+                           config.MODOS[self.modo][1], 12),
+                modos]
+        else:
+            self.panel_proteccion.controls.append(secundario(
+                "Las cuentas vinculadas con QR comprueban que el número tenga la app, esperan la pausa de protección, "
+                "muestran «escribiendo…» unos segundos y envían. No usan la pantalla de ningún teléfono.", 12))
+        self.panel_proteccion.controls += [aviso_riesgo("medio", m) for m in motivos[:2]]
         if actualizar_:
             actualizar(self.panel_proteccion)
 
@@ -635,19 +679,19 @@ class NuevaCampana:
 
     def _pintar_estimacion(self, actualizar_=True):
         app = self.app
-        telefonos = [e.telefono for e in app.dispositivos.listos() if e.telefono["id"] in self.elegidos]
+        telefonos = [e.telefono for e in app.dispositivos.listos(self.canal) if e.telefono["id"] in self.elegidos]
         n = len(self._a_enviar_final())
         largo = len((self.mensaje.value or "")) + 40
         ajustes = {**app.ajustes, "modo": self.modo}
         est = proteccion.estimar(n, telefonos, ajustes, largo, bool(self.imagen), app.db.enviados_hoy_por_telefono())
         if not telefonos:
             filas = [ft.Text("Tiempo estimado", size=15, weight=ft.FontWeight.W_700),
-                     secundario("Elige al menos un teléfono conectado para calcularlo.", 12.5)]
+                     secundario("Elige al menos una cuenta conectada para calcularlo.", 12.5)]
         else:
             filas = [ft.Text("Tiempo estimado", size=15, weight=ft.FontWeight.W_700),
                      ft.Text(est["texto"], size=22, weight=ft.FontWeight.W_700, color=ft.Colors.PRIMARY),
-                     secundario(f"{plural(n, 'mensaje')} con {plural(len(telefonos), 'teléfono')}: unos "
-                                f"{est['por_telefono']} por teléfono.", 12.5)]
+                     secundario(f"{plural(n, 'mensaje')} con {plural(len(telefonos), 'cuenta')}: unos "
+                                f"{est['por_telefono']} por cuenta.", 12.5)]
             if est["dias"] > 1:
                 filas.append(aviso_riesgo("info", f"Hoy se pueden enviar {est['capacidad_hoy']} sin pasar los "
                                                   "límites. El resto sale solo los días siguientes si dejas el "
@@ -662,7 +706,7 @@ class NuevaCampana:
         app = self.app
         saludos, cierres = self._listas()
         final = self._a_enviar_final()
-        telefonos = [e.telefono for e in app.dispositivos.listos() if e.telefono["id"] in self.elegidos]
+        telefonos = [e.telefono for e in app.dispositivos.listos(self.canal) if e.telefono["id"] in self.elegidos]
         ejemplo = mensajes.ejemplos(self.mensaje.value, saludos, cierres, bool(self.variar.value),
                                     final[:3], self._texto_baja() or None, n=1)[0]
         nivel = proteccion.nivel_actual(app.ajustes)
@@ -679,11 +723,15 @@ class NuevaCampana:
             ft.Text((self.nombre.value or "").strip(), size=18, weight=ft.FontWeight.W_700),
             dato(ft.Icons.GROUPS_OUTLINED, "Destinatarios", plural(len(final), "persona"),
                  f"Se omiten {len(self.excluidos)} de «No contactar»" if self.excluidos else None),
-            dato(ft.Icons.PHONE_ANDROID_OUTLINED, "Teléfonos", ", ".join(t["nombre"] for t in telefonos) or
-                 "Ninguno conectado"),
+            dato(ft.Icons.DEVICES_OUTLINED, f"Cuentas de {config.CANALES[self.canal]['nombre']}",
+                 ", ".join(t["nombre"] for t in telefonos) or "Ninguna conectada"),
             dato(ft.Icons.SHIELD_OUTLINED, "Protección",
                  config.NIVELES[nivel]["nombre"] if nivel in config.NIVELES else "Personalizada",
-                 "Imagen con texto" if self.imagen else config.MODOS[self.modo][0]),
+                 "Imagen con texto" if self.imagen else config.MODOS[self.modo][0] if self._android_elegidos() else
+                 "Directo, con «escribiendo…»"),
+            dato(ft.Icons.PERSON_REMOVE_OUTLINED, "Baja",
+                 "Con texto para darse de baja" if self.baja.value else "Sin texto para darse de baja",
+                 "Quien responda «NO» pasa solo a «No contactar»" if app.ajustes.get("baja_auto", True) else None),
             dato(ft.Icons.SCHEDULE, "Tiempo estimado", est["texto"] if telefonos else "—"),
         ]
         self._revisar_telefonos(telefonos)
@@ -701,25 +749,36 @@ class NuevaCampana:
         ], spacing=20, vertical_alignment=ft.CrossAxisAlignment.START, expand=True)
 
     def _revisar_telefonos(self, telefonos):
-        """Revisa en segundo plano lo necesario en cada teléfono elegido (WhatsApp y teclado)."""
+        """Revisa en segundo plano lo necesario en cada cuenta elegida: en los teléfonos, WhatsApp y el teclado; en
+        las cuentas vinculadas, que sigan conectadas."""
         app = self.app
         paquete = config.WA_APPS.get(app.ajustes.get("wa_app"), config.WA_APPS["business"])[1]
         nombre_app = config.WA_APPS.get(app.ajustes.get("wa_app"), config.WA_APPS["business"])[0]
         self._revision_estado = {"ok": False, "revisando": True}
-        items = [(bool(app.adb.ruta), "ADB está instalado", "Instálalo en Ajustes › Herramientas"),
-                 (bool(telefonos), f"{plural(len(telefonos), 'teléfono conectado', 'teléfonos conectados')}",
-                  "Conecta al menos uno (o guarda la campaña para después)")]
-        if not telefonos or not app.adb.ruta:
-            self._revision_estado = {"ok": False, "revisando": False}
+        android = [t for t in telefonos if (t.get("tipo") or "android") == "android"]
+        vinculadas = [t for t in telefonos if (t.get("tipo") or "android") != "android"]
+        items = [(bool(telefonos), f"{plural(len(telefonos), 'cuenta conectada', 'cuentas conectadas')}",
+                  "Conecta al menos una (o guarda la campaña para después)")]
+        if android or not telefonos:
+            items.insert(0, (bool(app.adb.ruta), "ADB está instalado", "Instálalo en Ajustes › Herramientas"))
+        for t in vinculadas:
+            items.append((app.sesiones.listo(t["id"]), f"{t['nombre']}: vinculada y conectada",
+                          "Revísala en Cuentas (puede haber que volver a escanear el QR)."))
+        items.append((True if self.baja.value else None, "El mensaje dice cómo darse de baja" if self.baja.value else
+                      "El mensaje no dice cómo darse de baja",
+                      "" if self.baja.value else "Actívalo en el paso 2: quien no puede salir de la lista, reporta."))
+        if not telefonos or (android and not app.adb.ruta) or not android:
+            self._revision_estado = {"ok": bool(telefonos) and all(i[0] is not False for i in items),
+                                     "revisando": False}
             self._pintar_chequeo(items)
             self._actualizar_boton_iniciar()
             return
         self._pintar_chequeo(items + [(None, "Revisando los teléfonos…", "")])
-        seriales = {t["id"]: app.dispositivos.serial_de(t["id"]) for t in telefonos}
+        seriales = {t["id"]: app.dispositivos.serial_de(t["id"]) for t in android}
 
         def trabajo():
             resultado = []
-            for t in telefonos:
+            for t in android:
                 serial = seriales.get(t["id"])
                 if not serial:
                     continue
@@ -742,7 +801,7 @@ class NuevaCampana:
         def listo(resultado):
             if self.paso != 3:
                 return
-            ok = all(r[0] is not False for r in resultado)
+            ok = all(r[0] is not False for r in items + resultado)
             self._revision_estado = {"ok": ok, "revisando": False}
             self._pintar_chequeo(items + resultado)
             self._actualizar_boton_iniciar()
@@ -771,7 +830,7 @@ class NuevaCampana:
         estado = self._revision_estado
         boton_.disabled = not estado.get("ok") or self.app.motor.activo
         boton_.tooltip = ("Ya hay un envío en curso" if self.app.motor.activo else
-                          "Revisando los teléfonos…" if estado.get("revisando") else
+                          "Revisando las cuentas…" if estado.get("revisando") else
                           "Resuelve lo marcado en rojo" if not estado.get("ok") else None)
         actualizar(boton_)
 
@@ -786,7 +845,8 @@ class NuevaCampana:
         return self.app.db.crear_campana({
             "nombre": (self.nombre.value or "").strip() or "Campaña", "mensaje": self.mensaje.value.strip(),
             "saludos": saludos, "cierres": cierres, "variar": bool(self.variar.value), "baja": self._texto_baja(),
-            "imagen": self.imagen or "", "modo": self.modo, "telefonos": sorted(self.elegidos)},
+            "imagen": self.imagen or "", "modo": self.modo, "telefonos": sorted(self.elegidos),
+            "canal": self.canal},
             self._a_enviar_final())
 
     def _terminar(self, campana_id):

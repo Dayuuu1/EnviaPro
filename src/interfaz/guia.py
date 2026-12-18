@@ -45,23 +45,24 @@ GENERAL = [
          "Te mostramos en un minuto para qué sirve cada parte del programa. Avanza con «Siguiente» o con las flechas "
          "del teclado; Esc cierra la guía. Puedes volver a verla cuando quieras desde «Ayuda».",
          lado="pantalla", icono=ft.Icons.WAVING_HAND_OUTLINED),
-    Paso("Inicio", "Cómo va el día: mensajes enviados, teléfonos conectados, cuántos mensajes puedes enviar todavía "
-         "hoy sin pasar los límites y avisos que requieren tu atención.", "menu:inicio", "menu"),
+    Paso("Inicio", "Cómo va el día: mensajes enviados, cuentas conectadas, respuestas, cuántos mensajes puedes "
+         "enviar todavía hoy sin pasar los límites y avisos que requieren tu atención.", "menu:inicio", "menu"),
     Paso("Campañas", "Cada envío masivo es una campaña: una lista de números y un mensaje. Aquí ves su avance, las "
          "continúas si quedaron pendientes, reintentas los fallidos o descargas el reporte en Excel.",
          "menu:campanas", "menu"),
-    Paso("Teléfonos", "Los teléfonos Android que envían los mensajes. Conecta uno nuevo por cable una sola vez: se "
-         "registra solo y luego trabaja por WiFi. Desde aquí ves su pantalla y su avance del día.",
+    Paso("Cuentas", "Las cuentas que envían: teléfonos Android conectados a la PC, cuentas de WhatsApp vinculadas "
+         "con un código QR (como WhatsApp Web) y cuentas de Telegram. Puedes tener varias y combinarlas.",
          "menu:telefonos", "menu"),
-    Paso("No contactar", "Las personas que pidieron no recibir más mensajes. Ningún envío les escribirá: respetarlas "
-         "es la mejor protección contra los reportes y los bloqueos.", "menu:contactos", "menu"),
-    Paso("Ajustes", "La protección contra bloqueos, el horario de envío, la app de WhatsApp, los saludos y cierres "
-         "por defecto, las herramientas y el aspecto del programa.", "menu:ajustes", "menu"),
-    Paso("Nueva campaña", "Prepara un envío en 4 pasos: los contactos, el mensaje, los teléfonos y la revisión final.",
+    Paso("Respuestas y bajas", "Lo que te responden y la lista «No contactar». Quien responde «NO» pasa solo a esa "
+         "lista: respetarlo es la mejor protección contra los reportes y los bloqueos.", "menu:contactos", "menu"),
+    Paso("Ajustes", "La protección contra bloqueos, el horario de envío, la app de WhatsApp, las cuentas QR y "
+         "Telegram, los textos por defecto, las bajas, las herramientas y el aspecto del programa.", "menu:ajustes",
+         "menu"),
+    Paso("Nueva campaña", "Prepara un envío en 4 pasos: los contactos, el mensaje, las cuentas y la revisión final.",
          "nueva", "menu-abajo", atajo="Ctrl+N", icono=ft.Icons.ADD_COMMENT_OUTLINED),
     Paso("Protección", "El nivel de protección activo y su riesgo. Tócalo para cambiarlo: «Muy seguro» para números "
          "nuevos, «Equilibrado» para el día a día.", "proteccion", "menu-abajo", icono=ft.Icons.SHIELD_OUTLINED),
-    Paso("Barra de estado", "Te dice siempre si ADB está listo y cuántos teléfonos están conectados.", "estado",
+    Paso("Barra de estado", "Te dice siempre si ADB está listo y cuántas cuentas están conectadas.", "estado",
          "abajo-izq", icono=ft.Icons.INFO_OUTLINE),
     Paso("Ayuda", "Aquí vuelves a ver este recorrido, la guía de la vista en la que estás y los consejos para "
          "evitar bloqueos de WhatsApp.", "ayuda", "abajo-izq", icono=ft.Icons.HELP_OUTLINE),
@@ -70,65 +71,75 @@ GENERAL = [
 GUIAS = {
     "general": ("Recorrido por EnvíaPro", ft.Icons.EXPLORE_OUTLINED, GENERAL),
     "inicio": ("Inicio", ft.Icons.SPACE_DASHBOARD_OUTLINED, [
-        Paso("¿Para qué sirve el inicio?", "De un vistazo sabes cuánto enviaste, qué teléfonos están listos y "
+        Paso("¿Para qué sirve el inicio?", "De un vistazo sabes cuánto enviaste, qué cuentas están listas y "
              "qué necesita tu atención.", lado="centro"),
-        Paso("Indicadores del día", "Mensajes enviados hoy, teléfonos conectados, lo que aún puedes enviar hoy "
-             "sin pasar los límites de protección y la tasa de éxito de la última semana.", "kpis", "abajo-der"),
+        Paso("Indicadores del día", "Mensajes enviados hoy, cuentas conectadas, lo que aún puedes enviar hoy "
+             "sin pasar los límites de protección y las respuestas recibidas.", "kpis", "abajo-der"),
         Paso("Actividad de 14 días", "Cada barra es un día: los enviados y los que no se pudieron enviar.",
              "grafico", "abajo-der"),
-        Paso("Tus teléfonos", "Cada teléfono con su conexión y su avance contra el límite de hoy.", "telefonos",
+        Paso("Tus cuentas", "Cada cuenta con su conexión y su avance contra el límite de hoy.", "telefonos",
              "abajo-izq"),
-        Paso("Requiere atención", "Avisos para resolver: falta ADB, teléfonos desconectados o restringidos, "
-             "campañas con pendientes. Tócalos para ir directo a resolverlos.", "alertas", "arriba-izq"),
+        Paso("Requiere atención", "Avisos para resolver: falta ADB, cuentas desconectadas, sesiones cerradas o "
+             "restringidas, campañas con pendientes. Tócalos para ir directo a resolverlos.", "alertas",
+             "arriba-izq"),
     ]),
     "campanas": ("Campañas", ft.Icons.CAMPAIGN_OUTLINED, [
         Paso("¿Para qué sirve esta vista?", "Aquí están todos tus envíos, del más reciente al más antiguo.",
              lado="centro"),
-        Paso("Nueva campaña", "Prepara un envío nuevo: contactos, mensaje, teléfonos y revisión.", "acciones",
+        Paso("Nueva campaña", "Prepara un envío nuevo: contactos, mensaje, cuentas y revisión.", "acciones",
              "abajo-der"),
         Paso("Lista de campañas", "Toca una campaña para ver su avance, continuarla, reintentar los fallidos o "
              "descargar el reporte.", "tabla", "abajo-der"),
     ]),
     "nueva": ("Nueva campaña", ft.Icons.ADD_COMMENT_OUTLINED, [
-        Paso("Cuatro pasos", "Primero los contactos, luego el mensaje, después los teléfonos y la protección, y al "
-             "final revisas todo antes de empezar. Puedes ir y volver entre pasos.", "pasos", "abajo-der"),
+        Paso("Cuatro pasos", "Primero los contactos, luego el mensaje, después el canal (WhatsApp o Telegram), las "
+             "cuentas y la protección, y al final revisas todo antes de empezar. Puedes ir y volver entre pasos.",
+             "pasos", "abajo-der"),
         Paso("El paso actual", "Completa lo que se pide. Los avisos en ámbar o rojo te dicen qué conviene cambiar "
              "para no arriesgar tus cuentas.", "cuerpo", "izq"),
         Paso("Avanzar", "«Continuar» revisa el paso antes de avanzar. En el último, «Iniciar envío» empieza la "
              "campaña.", "botones", "arriba-der"),
     ]),
     "detalle": ("Envío de una campaña", ft.Icons.SEND_OUTLINED, [
-        Paso("¿Para qué sirve esta vista?", "Sigues el envío en vivo: cuántos van, qué hace cada teléfono y lo que "
-             "va pasando.", lado="centro"),
-        Paso("Avance", "Enviados, no enviados, sin WhatsApp y pendientes.", "resumen", "abajo-der"),
+        Paso("¿Para qué sirve esta vista?", "Sigues el envío en vivo: cuántos van, qué hace cada cuenta, quién "
+             "respondió y lo que va pasando.", lado="centro"),
+        Paso("Avance", "Enviados, no enviados, sin la app, pendientes y cuántos respondieron.", "resumen",
+             "abajo-der"),
         Paso("Controles", "Pausa (el mensaje en curso vuelve a la cola), reanuda o detén el envío. Cuando no está "
              "enviando, continúa con los pendientes o reintenta los fallidos.", "controles", "abajo-der"),
-        Paso("Teléfonos", "Qué hace cada teléfono ahora: escribiendo, en pausa de protección, descansando o "
+        Paso("Cuentas", "Qué hace cada cuenta ahora: escribiendo, en pausa de protección, descansando o "
              "esperando el horario.", "telefonos", "abajo-der"),
         Paso("Destinatarios y actividad", "Cambia entre la lista de números y la «Actividad»: todo lo que pasó, "
-             "con la hora y el teléfono.", "registro", "arriba-izq"),
-        Paso("La lista", "Cada número con su estado; filtra por enviados, no enviados o sin WhatsApp. «Exportar» "
-             "la guarda en Excel.", "destinatarios", "arriba-der"),
+             "con la hora y la cuenta.", "registro", "arriba-izq"),
+        Paso("La lista", "Cada número con su estado y su respuesta; filtra por enviados, no enviados, sin la app o "
+             "«Respondieron». «Exportar» la guarda en Excel.", "destinatarios", "arriba-der"),
     ]),
-    "telefonos": ("Teléfonos", ft.Icons.PHONE_ANDROID_OUTLINED, [
-        Paso("¿Para qué sirve esta vista?", "Los teléfonos que envían los mensajes: su conexión, su batería, cuántos "
-             "mensajes llevan hoy y su pantalla en vivo.", lado="centro"),
-        Paso("Agregar y conectar", "«Agregar teléfono» te guía paso a paso. «Conectar todos por WiFi» vuelve a "
-             "conectar sin cable a los que ya registraste.", "acciones", "abajo-der"),
-        Paso("Tus teléfonos", "«Ver pantalla» para verlo y tocarlo desde la PC, «Preparar» para dejarlo listo y "
-             "los tres puntos para renombrarlo, marcarlo como número nuevo o quitarlo.", "lista", "abajo-der"),
+    "telefonos": ("Cuentas", ft.Icons.DEVICES_OUTLINED, [
+        Paso("¿Para qué sirve esta vista?", "Las cuentas que envían los mensajes: teléfonos Android, WhatsApp "
+             "vinculado con QR y Telegram. Ves su conexión, cuántos mensajes llevan hoy, sus respuestas y si alguna "
+             "está restringida o calentando.", lado="centro"),
+        Paso("Agregar y conectar", "«Agregar cuenta» te deja elegir: un teléfono por cable, tu WhatsApp con un "
+             "código QR (como WhatsApp Web) o tu Telegram. «Conectar todos» vuelve a conectar los teléfonos sin "
+             "cable.", "acciones", "abajo-der"),
+        Paso("Tus cuentas", "Filtra por tipo, envía un mensaje de prueba y usa los tres puntos para renombrar, "
+             "ponerle un límite propio, marcarla como número nuevo, volver a vincularla o quitarla.", "lista",
+             "abajo-der"),
     ]),
-    "contactos": ("No contactar", ft.Icons.PERSON_OFF_OUTLINED, [
-        Paso("¿Para qué sirve esta lista?", "Quien te pidió no recibir más mensajes va aquí. Las campañas los "
-             "omiten siempre, aunque estén en tu Excel.", lado="centro"),
+    "contactos": ("Respuestas y bajas", ft.Icons.REPLY_ALL, [
+        Paso("¿Para qué sirve?", "Aquí ves lo que te responden y la lista «No contactar»: quien pidió no recibir más "
+             "mensajes. Las campañas omiten esos números siempre, aunque estén en tu Excel.", lado="centro"),
+        Paso("Respuestas o No contactar", "Cambia entre lo que te respondieron y la lista de bajas. Quien responde "
+             "«NO» o «BAJA» pasa solo a «No contactar».", "pestanas", "abajo-der"),
         Paso("Agregar", "Pega números o carga un archivo. También puedes agregar los de una campaña.", "acciones",
              "abajo-der"),
-        Paso("La lista", "Busca un número o quítalo si la persona vuelve a aceptar mensajes.", "tabla",
+        Paso("La lista", "En «Respuestas», «Dar de baja» pasa a quien lo pidió con otras palabras. En «No "
+             "contactar», busca un número o quítalo si la persona vuelve a aceptar mensajes.", "tabla",
              "abajo-der"),
     ]),
     "ajustes": ("Ajustes", ft.Icons.SETTINGS_OUTLINED, [
         Paso("¿Para qué sirven los ajustes?", "Aquí adaptas EnvíaPro a tu forma de trabajar.", lado="centro"),
-        Paso("Apartados", "Protección, horario, WhatsApp, mensajes por defecto, herramientas, aspecto y datos.",
+        Paso("Apartados", "Protección, horario, WhatsApp, cuentas QR y Telegram, mensajes por defecto, respuestas "
+             "y bajas, herramientas, aspecto y datos.",
              "menu", "der"),
         Paso("Opciones", "Casi todo se guarda al momento; los textos largos tienen su botón «Guardar».", "cuerpo",
              "abajo-izq"),
@@ -146,20 +157,29 @@ CONSEJOS = [
      "Lo que más bloquea una cuenta son los reportes. Envía solo a personas que te dieron su número (alumnos, "
      "clientes) y diles quién eres en la primera línea."),
     (ft.Icons.TIMER_OUTLINED, "Ritmo humano",
-     "Usa «Equilibrado» o «Muy seguro». Las pausas al azar y los descansos hacen que el envío parezca hecho a mano."),
+     "Usa «Muy seguro» (viene por defecto), sobre todo si escribes a quien no te tiene guardado. Las pausas al azar "
+     "y los descansos hacen que el envío parezca hecho a mano."),
     (ft.Icons.TRENDING_UP, "Calienta los números nuevos",
-     "Un número recién creado empieza con 15 mensajes al día y sube poco a poco. Márcalo como «número nuevo» en "
-     "Teléfonos."),
+     "Toda cuenta nueva empieza con pocos mensajes al día y sube sola. Si agregas una cuenta que ya existía y "
+     "nunca envió en masa, márcala igual como «número nuevo» en Cuentas."),
+    (ft.Icons.FACT_CHECK_OUTLINED, "Usa listas limpias",
+     "Si muchos números no tienen WhatsApp, la lista es vieja o comprada: es la que más reportes trae. EnvíaPro "
+     "pausa el envío para avisarte."),
     (ft.Icons.SHUFFLE, "Que ningún mensaje sea igual",
      "Activa «Variar cada mensaje», usa {nombre} y variantes como {Hola|Buenas}."),
     (ft.Icons.LINK_OFF, "Cuidado con los enlaces",
      "Nunca uses acortadores (bit.ly…). Si puedes, deja el enlace para cuando te respondan."),
     (ft.Icons.FRONT_HAND_OUTLINED, "Respeta a quien no quiere",
-     "Agrega a «No contactar» a quien te pida no escribirle y activa el texto para darse de baja."),
+     "Deja activo el texto para darse de baja: quien responde «NO» pasa solo a «No contactar». Si alguien lo pide "
+     "con otras palabras, dalo de baja desde «Respuestas y bajas»."),
+    (ft.Icons.DEVICES_OUTLINED, "Reparte entre varias cuentas",
+     "Mejor varias cuentas con pocos mensajes cada una que una sola al límite. Puedes combinar teléfonos y cuentas "
+     "vinculadas con QR en la misma campaña."),
     (ft.Icons.PHONELINK_SETUP, "Usa la cuenta también como persona",
      "Responde los mensajes, guarda contactos y conversa. Una cuenta que solo envía masivos es sospechosa."),
     (ft.Icons.GPP_MAYBE_OUTLINED, "Si llega una restricción, para",
-     "EnvíaPro detiene el envío solo. Espera a que se levante y vuelve con «Muy seguro» y menos números."),
+     "EnvíaPro detiene el envío solo, deja descansar la cuenta (48 horas, más si se repite) y después la vuelve a "
+     "calentar. Revisa la lista y el mensaje antes de seguir."),
 ]
 
 

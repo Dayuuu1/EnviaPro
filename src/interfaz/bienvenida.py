@@ -1,6 +1,7 @@
 """Primer arranque: deja todo listo en cuatro pasos.
 
-1. Herramientas: descarga ADB (o importa la configuración del programa anterior).
+1. Herramientas: descarga ADB (o importa la configuración del programa anterior). Quien solo usará cuentas
+   vinculadas con QR o Telegram puede saltarlo: no necesita ADB ni el paso del teléfono.
 2. Teléfono: cómo activar la depuración USB, detección en vivo y conexión por WiFi.
 3. WhatsApp: qué app se usa, el código de país y la preparación de los teléfonos (teclado ADB).
 4. Protección: nivel, horario y el compromiso de uso responsable.
@@ -15,7 +16,7 @@ from nucleo import config, herramientas, proteccion, reportes
 from nucleo.utils import hora_valida, plural
 
 from . import estilo
-from .estilo import Marca, accion, actualizar, boton, campo, con_evento, secundario, tarea, tarjeta
+from .estilo import Marca, accion, actualizar, boton, campo, secundario, tarea, tarjeta
 
 PASOS = [("Herramientas", ft.Icons.BUILD_OUTLINED), ("Teléfono", ft.Icons.PHONE_ANDROID),
          ("WhatsApp", ft.Icons.CHAT_OUTLINED), ("Protección", ft.Icons.SHIELD_OUTLINED)]
@@ -29,7 +30,8 @@ class Bienvenida:
         self.paso = 0
         aj = app.ajustes
         self.wa_app = aj.get("wa_app") or "business"
-        self.nivel = proteccion.nivel_actual(aj) if proteccion.nivel_actual(aj) in config.NIVELES else "equilibrado"
+        self.nivel = proteccion.nivel_actual(aj) if proteccion.nivel_actual(aj) in config.NIVELES else "seguro"
+        self.solo_qr = False             # no usará teléfonos por ADB: solo cuentas vinculadas con QR o Telegram
         self.pais = campo("Código de país", aj.get("pais") or "51", ancho=150, max_length=4, prefix="+",
                           input_filter=ft.NumbersOnlyInputFilter())
         self.hora_inicio = estilo.campo_hora(aj.get("hora_inicio") or "08:00")
@@ -51,9 +53,10 @@ class Bienvenida:
             ft.Column([
                 ft.Row([ft.Image(src="icon.png", width=46, height=46),
                         ft.Column([ft.Text(f"Bienvenido a {config.APP_NOMBRE}", size=22, weight=ft.FontWeight.W_700),
-                                   secundario("Envía campañas de WhatsApp desde tus teléfonos Android cuidando tus "
-                                              "números. Déjalo listo en cuatro pasos; todo se puede cambiar después "
-                                              "en Ajustes.", 13)], spacing=2, expand=True)], spacing=14),
+                                   secundario("Envía campañas de WhatsApp y Telegram desde tus teléfonos Android o "
+                                              "tus cuentas vinculadas con QR, cuidando tus números. Déjalo listo en "
+                                              "cuatro pasos; todo se puede cambiar después en Ajustes.", 13)],
+                                  spacing=2, expand=True)], spacing=14),
                 ft.Container(self.indicador, padding=ft.Padding.symmetric(vertical=12)),
                 self.cuerpo, self.error, self.botones,
             ], spacing=10, expand=True),
@@ -89,6 +92,8 @@ class Bienvenida:
         atras = boton("Atrás", on_click=accion(self._mover, -1), tipo="fantasma") if self.paso else ft.Container()
         ultimo = self.paso == len(PASOS) - 1
         extra = []
+        if self.paso == 0 and not self.app.adb.disponible:
+            extra = [boton("Solo usaré cuentas QR o Telegram", ft.Icons.QR_CODE_2, accion(self._solo_qr), "fantasma")]
         if self.paso == 1:
             extra = [boton("Lo haré después", on_click=accion(self._mover, 1), tipo="fantasma")]
         self.botones.controls = [atras, ft.Container(expand=True), *extra,
@@ -105,8 +110,9 @@ class Bienvenida:
         actualizar(self.error)
 
     def _validar(self):
-        if self.paso == 0 and not self.app.adb.disponible:
-            return "Descarga ADB (o elige tu adb.exe) para continuar: sin él no se pueden conectar los teléfonos."
+        if self.paso == 0 and not self.app.adb.disponible and not self.solo_qr:
+            return ("Descarga ADB (o elige tu adb.exe) para continuar: sin él no se pueden conectar los teléfonos. "
+                    "Si solo usarás cuentas vinculadas con QR o Telegram, pulsa «Solo usaré cuentas QR o Telegram».")
         if self.paso == 2:
             pais = (self.pais.value or "").strip()
             if not pais:
@@ -125,7 +131,14 @@ class Bienvenida:
             self._error(problema)
             return
         self.paso += delta
+        if self.paso == 1 and self.solo_qr:        # sin ADB no hay teléfono que conectar
+            self.paso += delta
+        self.paso = max(0, self.paso)
         self._pintar()
+
+    def _solo_qr(self):
+        self.solo_qr = True
+        self._mover(1)
 
     # ── 1. Herramientas ──
 
@@ -330,17 +343,33 @@ class Bienvenida:
                 padding=16, border_radius=12, expand=True, ink=True, on_click=accion(self._elegir_wa, clave),
                 bgcolor=estilo.suave(Marca.primario, 0.06) if activo else ft.Colors.SURFACE,
                 border=ft.Border.all(2 if activo else 1, ft.Colors.PRIMARY if activo else ft.Colors.OUTLINE_VARIANT))
-        listos = self.app.dispositivos.listos()
+        listos = [e for e in self.app.dispositivos.listos() if e.tipo == "android"]
         if not self.revision_wa.controls:
             self.revision_wa.controls = [secundario(
                 "Conecta un teléfono para revisarlo." if not listos else
                 f"{plural(len(listos), 'teléfono conectado', 'teléfonos conectados')}. Pulsa «Revisar y preparar» "
                 "para comprobar WhatsApp e instalar el teclado ADB.", 12.5)]
+        qr = tarjeta(ft.Row([
+            estilo.icono_caja(ft.Icons.QR_CODE_2, "#0F766E", 40),
+            ft.Column([ft.Text("Cuentas vinculadas con QR y Telegram", size=14, weight=ft.FontWeight.W_700),
+                       secundario("Al terminar, en Cuentas › «Agregar cuenta» vinculas tu WhatsApp con un código QR "
+                                  "(como WhatsApp Web) o tu Telegram. Envían sin teléfono conectado a la PC.", 12)],
+                      spacing=2, expand=True)], spacing=14))
+        if self.solo_qr:
+            return ft.Column([
+                ft.Text("Tus cuentas", size=15, weight=ft.FontWeight.W_700),
+                ft.Row([self.pais, secundario("Se agrega a los números que no lo traen. Perú: 51 (números de 9 "
+                                              "dígitos).", 12.5, expand=True)], spacing=12),
+                qr,
+                estilo.aviso_caja("Si más adelante quieres enviar también desde teléfonos Android, instala ADB en "
+                                  "Ajustes › Herramientas.", estilo.AZUL, ft.Icons.INFO_OUTLINE),
+            ], spacing=16, scroll=ft.ScrollMode.AUTO)
         return ft.Column([
             ft.Text("¿Qué WhatsApp usan tus teléfonos?", size=15, weight=ft.FontWeight.W_700),
             ft.Row([opcion("business"), opcion("normal")], spacing=12),
             ft.Row([self.pais, secundario("Se agrega a los números que no lo traen. Perú: 51 (números de 9 dígitos).",
                                           12.5, expand=True)], spacing=12),
+            qr,
             tarjeta(ft.Column([
                 ft.Row([ft.Column([ft.Text("Preparar los teléfonos", size=14, weight=ft.FontWeight.W_700),
                                    secundario("Instala el «teclado ADB» (para escribir tildes y emojis) y deja la "
@@ -360,7 +389,7 @@ class Bienvenida:
 
     def _preparar(self):
         app = self.app
-        listos = app.dispositivos.listos()
+        listos = [e for e in app.dispositivos.listos() if e.tipo == "android"]
         nombre_wa, paquete = config.WA_APPS[self.wa_app]
         self.revision_wa.controls = [ft.Row([estilo.girando(16), secundario("Revisando…", 13)], spacing=10)]
         actualizar(self.revision_wa)
@@ -408,7 +437,7 @@ class Bienvenida:
                                 color=ft.Colors.PRIMARY if activo else ft.Colors.OUTLINE, size=20)]),
                 ft.Text(datos["nombre"], size=14.5, weight=ft.FontWeight.W_700),
                 secundario(datos["descripcion"], 11.5),
-                secundario(f"Hasta {datos['limite_dia']} por día y teléfono", 11.5, weight=ft.FontWeight.W_600),
+                secundario(f"Hasta {datos['limite_dia']} por día y cuenta", 11.5, weight=ft.FontWeight.W_600),
             ], spacing=6), padding=14, border_radius=12, expand=True, ink=True,
                 bgcolor=estilo.suave(Marca.primario, 0.06) if activo else ft.Colors.SURFACE,
                 border=ft.Border.all(2 if activo else 1, ft.Colors.PRIMARY if activo else ft.Colors.OUTLINE_VARIANT),
@@ -449,5 +478,6 @@ class Bienvenida:
             app.aviso(f"Se cargaron los {len(pendientes)} números pendientes del programa anterior.", "ok",
                       duracion=7000)
         else:
-            app.aviso("¡Listo! Crea tu primera campaña con «Nueva campaña».", "ok", duracion=7000)
+            app.aviso("¡Listo! Vincula tu WhatsApp o tu Telegram en Cuentas y crea tu primera campaña." if self.solo_qr
+                      else "¡Listo! Crea tu primera campaña con «Nueva campaña».", "ok", duracion=7000)
         app.guia.al_iniciar()

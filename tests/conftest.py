@@ -30,7 +30,7 @@ class DispositivosFalsos:
         self.ids = ids
         self.adb = None
 
-    def listos(self):
+    def listos(self, canal=None):
         return [Estado(self.db.telefono(i), f"SERIE{i}", "USB", "listo") for i in self.ids]
 
     def serial_de(self, telefono_id):

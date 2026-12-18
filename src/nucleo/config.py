@@ -5,8 +5,8 @@ import sys
 
 APP_NOMBRE = "EnvíaPro"
 APP_ID = "EnviaPro"                 # nombre sin tildes para carpetas, archivos y el mutex
-APP_DESCRIPCION = "Envíos masivos de WhatsApp desde tus teléfonos Android"
-APP_VERSION = "1.1.0"
+APP_DESCRIPCION = "Envíos masivos por WhatsApp y Telegram desde tus cuentas"
+APP_VERSION = "1.2.0"
 EDITOR = "Dev_Dayuuu"
 
 # ── Rutas ──
@@ -16,6 +16,7 @@ DATOS_DIR = os.environ.get("ENVIAPRO_DATOS") or os.path.join(_BASE_LOCAL, APP_ID
 BASE_DATOS = os.path.join(DATOS_DIR, "enviapro.db")
 REGISTRO_PATH = os.path.join(DATOS_DIR, "eventos.log")
 HERRAMIENTAS_DIR = os.path.join(DATOS_DIR, "herramientas")
+SESIONES_DIR = os.path.join(DATOS_DIR, "sesiones")    # cuentas vinculadas por QR (WhatsApp y Telegram)
 DOCUMENTOS_DIR = os.path.join(os.path.expanduser("~"), "Documents", APP_ID)
 
 # Archivos que viajan con el programa (ícono, teclado ADB). En el .exe quedan en sys._MEIPASS.
@@ -26,6 +27,31 @@ else:
 ADBKB_APK = os.path.join(ASSETS_DIR, "ADBKeyboard.apk")
 
 URL_PLATFORM_TOOLS = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+
+# ── Cuentas y canales ──
+# Una «cuenta» es por donde salen los mensajes: un teléfono Android (ADB), un WhatsApp vinculado con QR (como
+# WhatsApp Web) o una cuenta de Telegram vinculada con QR. Todas se guardan en la tabla `telefonos`.
+TIPOS_CUENTA = {
+    "android": {"nombre": "Teléfono Android", "corto": "Android", "canal": "whatsapp", "icono": "PHONE_ANDROID",
+                "descripcion": "WhatsApp en un teléfono conectado a esta PC por cable o por WiFi. Escribe como una "
+                               "persona en la pantalla del teléfono."},
+    "wa_qr": {"nombre": "WhatsApp con QR", "corto": "WhatsApp QR", "canal": "whatsapp", "icono": "QR_CODE_2",
+              "descripcion": "Vincula tu WhatsApp escaneando un código QR, como WhatsApp Web. Sin cables ni teléfono "
+                             "conectado a la PC: los mensajes salen de tu cuenta."},
+    "telegram": {"nombre": "Telegram", "corto": "Telegram", "canal": "telegram", "icono": "SEND",
+                 "descripcion": "Vincula tu cuenta de Telegram escaneando un código QR desde la app (Ajustes › "
+                                "Dispositivos). Envía a números que tengan Telegram."},
+}
+CANALES = {
+    "whatsapp": {"nombre": "WhatsApp", "sin_cuenta": "Sin WhatsApp", "icono": "CHAT"},
+    "telegram": {"nombre": "Telegram", "sin_cuenta": "Sin Telegram", "icono": "SEND"},
+}
+
+
+def canal_de(tipo):
+    """El canal («whatsapp» o «telegram») por el que envía un tipo de cuenta."""
+    return (TIPOS_CUENTA.get(tipo or "android") or TIPOS_CUENTA["android"])["canal"]
+
 
 # ── WhatsApp ──
 WA_APPS = {
@@ -90,7 +116,20 @@ CALENTAMIENTO_DIAS = 14
 CALENTAMIENTO_BASE = 15          # mensajes el primer día
 CALENTAMIENTO_PASO = 10          # mensajes más por cada día que pasa
 
-RESTRICCION_HORAS = 24           # tras una restricción, el teléfono queda fuera de los envíos este tiempo
+# Tras una restricción la cuenta queda fuera de los envíos y, al volver, calienta de nuevo desde cero. Cada restricción
+# en menos de RESTRICCION_MEMORIA_DIAS alarga la espera: 48 h la primera, 4 días la segunda y 7 días desde la tercera.
+RESTRICCION_HORAS = (48, 96, 168)
+RESTRICCION_MEMORIA_DIAS = 30
+
+# Lista dudosa: si muchos números de la lista no tienen la app, la lista es vieja o comprada, y esas listas traen
+# reportes. Tras LISTA_DUDOSA_MINIMO intentos, si la proporción sin cuenta supera LISTA_DUDOSA_PROPORCION, el envío
+# se pausa y avisa.
+LISTA_DUDOSA_MINIMO = 20
+LISTA_DUDOSA_PROPORCION = 0.30
+
+# Respuestas que piden no recibir más mensajes (comparadas sin tildes ni signos, con todo el mensaje).
+BAJA_PALABRAS = ["no", "baja", "stop", "parar", "para", "basta", "cancelar", "salir", "no gracias", "no más",
+                 "unsubscribe", "eliminar", "borrar", "darme de baja", "dar de baja", "no me interesa"]
 
 SALUDOS = [
     "Hola 👋", "Hola, ¿cómo estás?", "Hola, ¿qué tal?", "{saludo} 👋", "{saludo}, ¿cómo estás?",
@@ -116,19 +155,26 @@ AJUSTES_DEFECTO = {
     "escritura": "agil",                      # ritmo de escritura (ESCRITURAS)
     "letras_seg_min": 8, "letras_seg_max": 14,  # solo con el ritmo «Personalizado»
     "carga_max": 12,                          # espera máxima a que abra el chat (s): sigue apenas está listo
-    # Protección
-    "nivel": "equilibrado",
-    **{k: NIVELES["equilibrado"][k] for k in CLAVES_NIVEL},
+    # Protección («Muy seguro» por defecto: lo prudente para escribir a quien no tiene guardado tu número)
+    "nivel": "seguro",
+    **{k: NIVELES["seguro"][k] for k in CLAVES_NIVEL},
     "horario_activo": True, "hora_inicio": "08:00", "hora_fin": "20:00", "domingos": False,
     "detener_todo_si_restringe": True,
     "fallos_seguidos": 5,
     "no_repetir_dias": 7,                      # no volver a escribir a quien recibió un mensaje hace poco
+    "calentar_nuevos": True,                   # toda cuenta nueva empieza con el calentamiento
+    "pausar_lista_dudosa": True,               # pausar si muchos números de la lista no tienen la app
     # Mensaje
     "variar": True,
     "saludos": SALUDOS,
     "cierres": CIERRES,
-    "baja_activa": False,
+    "baja_activa": True,
     "baja_texto": "Si no deseas recibir más mensajes, responde NO.",
+    "baja_auto": True,                         # leer las respuestas y pasar a «No contactar» a quien responde NO
+    "baja_palabras": BAJA_PALABRAS,
+    # Cuentas vinculadas con QR
+    "qr_escribiendo": True,                    # mostrar «escribiendo…» al destinatario antes de cada mensaje
+    "tg_api_id": "", "tg_api_hash": "",        # credenciales propias de Telegram (my.telegram.org)
     # Herramientas
     "adb": "", "scrcpy": "",
     # Guías de uso

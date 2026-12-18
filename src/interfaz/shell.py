@@ -1,5 +1,5 @@
 """Marco del programa: barra lateral (marca, secciones, «Nueva campaña», envío en curso y nivel de protección)
-y barra de estado (ayuda, ADB, teléfonos conectados y versión)."""
+y barra de estado (ayuda, ADB, cuentas conectadas y versión)."""
 
 import flet as ft
 
@@ -31,7 +31,7 @@ class Shell:
                     self.app.ir, "ajustes"), tooltip="Herramientas: Ajustes › Herramientas"),
                 ft.Container(width=1, height=12, bgcolor=ft.Colors.OUTLINE_VARIANT),
                 ft.Container(ft.Row([self.tel_punto, self.tel_texto], spacing=6),
-                             on_click=accion(self.app.ir, "telefonos"), tooltip="Ver los teléfonos"),
+                             on_click=accion(self.app.ir, "telefonos"), tooltip="Ver las cuentas"),
                 ft.Container(expand=True),
                 estilo.secundario(f"{config.APP_NOMBRE} {config.APP_VERSION}", 11.5),
             ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER))
@@ -51,7 +51,7 @@ class Shell:
             ft.Container(ft.Image(src="icon.png", width=40, height=40), width=40, height=40),
             ft.Column([
                 ft.Text(config.APP_NOMBRE, size=16, weight=ft.FontWeight.W_700, color=claro),
-                ft.Text("Envíos por WhatsApp", size=11.5, color=Marca.lateral_texto),
+                ft.Text("WhatsApp y Telegram", size=11.5, color=Marca.lateral_texto),
             ], spacing=1, expand=True, tight=True),
         ], spacing=12), padding=ft.Padding.only(left=18, right=12, top=20, bottom=12))
 
@@ -219,17 +219,20 @@ class Shell:
 
     def actualizar_estado(self):
         app = self.app
+        estados = app.dispositivos.estados()
+        con_android = any(e.tipo == "android" for e in estados) or not estados
         if app.adb.ruta:
             self.adb_punto.bgcolor, self.adb_texto.value = estilo.VERDE, "ADB listo"
-        else:
+        elif con_android:
             self.adb_punto.bgcolor, self.adb_texto.value = estilo.ROJO, "Falta instalar ADB"
-        estados = app.dispositivos.estados()
+        else:
+            self.adb_punto.bgcolor, self.adb_texto.value = estilo.GRIS, "Sin ADB (no hace falta con QR)"
         listos = sum(1 for e in estados if e.listo)
         if not estados:
-            self.tel_punto.bgcolor, self.tel_texto.value = estilo.GRIS, "Sin teléfonos registrados"
+            self.tel_punto.bgcolor, self.tel_texto.value = estilo.GRIS, "Sin cuentas registradas"
         else:
             self.tel_punto.bgcolor = estilo.VERDE if listos else estilo.AMBAR
-            self.tel_texto.value = f"{listos} de {len(estados)} teléfonos conectados"
+            self.tel_texto.value = f"{listos} de {len(estados)} cuentas conectadas"
         self._pintar_proteccion()
         actualizar(self.adb_punto, self.adb_texto, self.tel_punto, self.tel_texto, self.proteccion_texto,
                    self.proteccion_riesgo, self.proteccion_icono)

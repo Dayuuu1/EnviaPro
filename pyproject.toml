@@ -1,7 +1,7 @@
 [project]
 name = "enviapro"
-version = "1.1.0"
-description = "Envíos masivos de WhatsApp desde teléfonos Android, con protección contra bloqueos (Flet, Windows)"
+version = "1.2.0"
+description = "Envíos masivos de WhatsApp y Telegram desde teléfonos Android y cuentas vinculadas con QR, con protección contra bloqueos (Flet, Windows)"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Dev_Dayuuu" }]
@@ -9,6 +9,9 @@ dependencies = [
     "flet==1.0.5",
     "openpyxl==3.1.5",        # listas de contactos y reportes en Excel
     "pillow==13.0.0",         # imagen adjunta y captura de pantalla del teléfono
+    "neonize==0.12.4",        # cuentas de WhatsApp vinculadas con QR (como WhatsApp Web)
+    "telethon==1.46.0",       # cuentas de Telegram vinculadas con QR
+    "segno==1.6.6",           # dibuja el código QR de vinculación
 ]
 
 [project.optional-dependencies]

@@ -12,6 +12,9 @@ máximo), así cada paso dura lo que tarda el teléfono. Nunca se da un mensaje 
 tocar Enviar se vuelve a leer la pantalla y el texto tiene que haber desaparecido del cuadro de escritura (o la
 vista previa de la imagen tiene que haberse cerrado). Si WhatsApp muestra que la cuenta está restringida se lanza
 `CuentaRestringida` para detener ese teléfono.
+
+Las respuestas de los destinatarios se leen sin tocar la pantalla: de las notificaciones del teléfono
+(`dumpsys notification`) y, mientras envía «como una persona», de los chats sin leer de la lista de chats.
 """
 
 import base64
@@ -23,7 +26,7 @@ import time
 from urllib.parse import quote
 
 from . import config
-from .adb import ATRAS, buscar_nodo, textos_visibles
+from .adb import ATRAS, buscar_nodo, buscar_nodos, textos_visibles
 from .mensajes import URL, clave_corta
 
 ADBKB_PKG = "com.android.adbkeyboard"
@@ -62,7 +65,79 @@ class EnvioFallido(RuntimeError):
 
 
 class SinWhatsApp(EnvioFallido):
-    """El número no tiene WhatsApp."""
+    """El número no tiene WhatsApp (o Telegram, en una cuenta de Telegram)."""
+
+
+class EsperaForzada(EnvioFallido):
+    """La plataforma pide esperar antes de seguir (por ejemplo, el «FloodWait» de Telegram)."""
+
+    def __init__(self, segundos, texto=""):
+        super().__init__(texto or f"pide esperar {int(segundos)} s antes de seguir")
+        self.segundos = max(1, int(segundos))
+
+
+# ── Respuestas de los destinatarios ──
+
+_TELEFONO = re.compile(r"[+\d\s\-().\u00a0\u202a\u202c]{8,}")
+_RESUMEN = re.compile(r"^\d+ (mensajes|messages|chats|nuevos)|mensajes nuevos|new messages", re.I)
+_EXTRA = r"^\s*android\.%s=\w+ \((.*)\)\s*$"
+
+
+def numero_de_titulo(titulo):
+    """Los dígitos de un título de chat que es un número sin guardar («+51 987 654 321»), o None si es un nombre."""
+    titulo = (titulo or "").strip()
+    if not _TELEFONO.fullmatch(titulo):
+        return None
+    digitos = re.sub(r"\D", "", titulo)
+    return digitos if 8 <= len(digitos) <= 15 else None
+
+
+def respuestas_en_notificaciones(salida, paquete):
+    """[(número, texto)] de las notificaciones de WhatsApp de chats con números sin guardar, a partir de la salida de
+    `dumpsys notification --noredact`. Se ignoran los resúmenes («3 mensajes nuevos») y los grupos."""
+    salida = salida or ""
+    encontradas = []
+    for bloque in re.split(r"NotificationRecord\(", salida)[1:]:
+        if f"pkg={paquete} " not in bloque and f"pkg={paquete}\n" not in bloque:
+            continue
+        titulo = re.search(_EXTRA % "title", bloque, re.M)
+        texto = re.search(_EXTRA % "text", bloque, re.M)
+        if not titulo or not texto:
+            continue
+        numero = numero_de_titulo(titulo.group(1))
+        cuerpo = texto.group(1).strip()
+        if numero and cuerpo and not _RESUMEN.search(cuerpo):
+            encontradas.append((numero, cuerpo))
+    return encontradas
+
+
+def respuestas_en_lista_de_chats(xml):
+    """[(número, texto)] de los chats SIN LEER de la lista de chats cuyo título es un número sin guardar: el globo de
+    «no leídos» se une con el título y la vista previa de su misma fila."""
+    nombres = buscar_nodos(xml, "conversations_row_contact_name")
+    vistas = buscar_nodos(xml, "single_msg_tv")
+    salida = []
+    for globo in buscar_nodos(xml, "conversations_row_message_count"):
+        fila = [n for n in nombres if n["y1"] <= globo["cy"] + 40 and n["y2"] >= globo["y1"] - 80]
+        if not fila:
+            continue
+        nombre = min(fila, key=lambda n: abs(n["cy"] - globo["cy"]))
+        numero = numero_de_titulo(nombre["texto"])
+        if not numero:
+            continue
+        vista = min(vistas, key=lambda n: abs(n["cy"] - globo["cy"]), default=None)
+        if vista and abs(vista["cy"] - globo["cy"]) < 120 and vista["texto"].strip():
+            salida.append((numero, vista["texto"].strip()))
+    return salida
+
+
+def leer_notificaciones(adb, serial, paquete):
+    """Las respuestas que muestran las notificaciones del teléfono (no toca la pantalla)."""
+    try:
+        return respuestas_en_notificaciones(adb.shell("dumpsys", "notification", "--noredact", serial=serial,
+                                                      timeout=20), paquete)
+    except Exception:
+        return []
 
 
 # ── Teclado ADB (escribe tildes y emojis) ──
@@ -179,6 +254,15 @@ class Remitente:
         self.esperar = esperar or (lambda s: time.sleep(s) or True)
         self.avisar = avisar or (lambda texto, paso=None: None)
         self.rng = rng or random
+        self._respuestas = []              # respuestas vistas en la lista de chats mientras envía
+
+    # ── Respuestas ──
+
+    def tomar_respuestas(self):
+        """Las respuestas vistas desde la última vez: las de la lista de chats y las de las notificaciones."""
+        vistas, self._respuestas = self._respuestas, []
+        unicas = list(dict.fromkeys(vistas + leer_notificaciones(self.adb, self.serial, self.paquete)))
+        return unicas
 
     # ── Utilidades ──
 
@@ -365,6 +449,7 @@ class Remitente:
         for _ in range(intentos):
             xml = self._pantalla()
             if xml and buscar_nodo(xml, "fab"):
+                self._respuestas += respuestas_en_lista_de_chats(xml)
                 return xml
             self.adb.tecla(self.serial, ATRAS)
             time.sleep(0.6)

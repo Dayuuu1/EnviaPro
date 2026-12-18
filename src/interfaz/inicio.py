@@ -1,5 +1,5 @@
-"""Inicio: el día de un vistazo (enviados, teléfonos, lo que aún se puede enviar hoy), la actividad de 14 días,
-el envío en curso o la última campaña, y lo que necesita atención."""
+"""Inicio: el día de un vistazo (enviados, cuentas, lo que aún se puede enviar hoy, respuestas), la actividad de 14
+días, el envío en curso o la última campaña, y lo que necesita atención."""
 
 from datetime import timedelta
 
@@ -9,7 +9,7 @@ from nucleo import config, proteccion
 from nucleo.utils import DIAS_CORTOS, ahora, fecha_larga, fh_relativa, plural, saludo
 
 from . import estilo
-from .componentes import COLOR_TELEFONO, barra_conteo, insignia_campana, leyenda_conteo
+from .componentes import COLOR_TELEFONO, COLOR_TIPO, ICONO_TIPO, barra_conteo, insignia_campana, leyenda_conteo
 from .estilo import Marca, accion, actualizar, boton, secundario, tarjeta
 
 DIAS_GRAFICO = 14
@@ -23,8 +23,9 @@ class Inicio:
         self.fecha = secundario("", 13)
         self.kpis = {
             "hoy": estilo.kpi("Enviados hoy", "—", ft.Icons.SEND_OUTLINED, Marca.primario),
-            "telefonos": estilo.kpi("Teléfonos conectados", "—", ft.Icons.PHONE_ANDROID_OUTLINED, estilo.AZUL),
+            "telefonos": estilo.kpi("Cuentas conectadas", "—", ft.Icons.DEVICES_OUTLINED, estilo.AZUL),
             "capacidad": estilo.kpi("Aún puedes enviar hoy", "—", ft.Icons.SHIELD_OUTLINED, estilo.VERDE),
+            "respuestas": estilo.kpi("Respuestas hoy", "—", ft.Icons.REPLY_ALL, estilo.CIAN),
             "exito": estilo.kpi("Éxito (7 días)", "—", ft.Icons.TASK_ALT, estilo.VIOLETA),
         }
         self.grafico = ft.Container(height=200, alignment=ft.Alignment.CENTER, content=estilo.girando(22))
@@ -37,7 +38,7 @@ class Inicio:
             return estilo.zona(self.zonas, clave, control)
         filas = [
             estilo.encabezado("", ft.Column([self.saludo, self.fecha], spacing=2), [
-                boton("Teléfonos", ft.Icons.PHONE_ANDROID_OUTLINED, accion(app.ir, "telefonos")),
+                boton("Cuentas", ft.Icons.DEVICES_OUTLINED, accion(app.ir, "telefonos")),
                 boton("Nueva campaña", ft.Icons.ADD_COMMENT_OUTLINED, accion(app.nueva_campana), "primario")]),
             z("kpis", ft.Row(list(self.kpis.values()), spacing=14)),
             ft.Row([
@@ -51,7 +52,7 @@ class Inicio:
             ], spacing=14, vertical_alignment=ft.CrossAxisAlignment.START),
             ft.Row([
                 z("telefonos", tarjeta(ft.Column([
-                    ft.Row([ft.Text("Tus teléfonos", size=15, weight=ft.FontWeight.W_700), ft.Container(expand=True),
+                    ft.Row([ft.Text("Tus cuentas", size=15, weight=ft.FontWeight.W_700), ft.Container(expand=True),
                             boton("Administrar", on_click=accion(app.ir, "telefonos"), tipo="fantasma", alto=30)]),
                     self.lista_telefonos], spacing=8), expand=True)),
                 z("alertas", tarjeta(ft.Column([ft.Text("Requiere atención", size=15, weight=ft.FontWeight.W_700),
@@ -74,7 +75,7 @@ class Inicio:
         self._pintar_alertas()
 
     def _evento(self, tipo, _datos):
-        if self.app.seccion_viva("inicio") is self and tipo in ("progreso", "fin", "estado"):
+        if self.app.seccion_viva("inicio") is self and tipo in ("progreso", "fin", "estado", "restringido"):
             self.refrescar()
 
     def refrescar(self):
@@ -96,6 +97,11 @@ class Inicio:
         ok, mal = sum(d[0] for d in semana), sum(d[1] for d in semana)
         estilo.fijar_kpi(self.kpis["exito"], f"{100 * ok / (ok + mal):.0f} %" if ok + mal else "—",
                          f"{ok} de {ok + mal} mensajes" if ok + mal else "Aún sin envíos esta semana")
+        desde = ahora().replace(hour=0, minute=0, second=0, microsecond=0)
+        respuestas, bajas = db.respuestas_desde(desde), db.respuestas_desde(desde, solo_bajas=True)
+        estilo.fijar_kpi(self.kpis["respuestas"], respuestas,
+                         f"{plural(bajas, 'pidió', 'pidieron')} la baja" if bajas else
+                         "Nadie pidió la baja" if respuestas else "Aún sin respuestas hoy")
         actualizar(*self.kpis.values())
 
     def _pintar_telefonos(self):
@@ -107,7 +113,7 @@ class Inicio:
         capacidad = sum(max(0, proteccion.limite_del_telefono(reglas, e.telefono) - hoy.get(e.telefono["id"], 0))
                         for e in listos if not proteccion.restringido(e.telefono))
         estilo.fijar_kpi(self.kpis["telefonos"], f"{len(listos)} de {len(estados)}" if estados else "0",
-                         "Listos para enviar" if listos else "Conecta uno para empezar")
+                         "Listas para enviar" if listos else "Agrega o conecta una para empezar")
         nivel = proteccion.nivel_actual(app.ajustes)
         nombre = config.NIVELES[nivel]["nombre"] if nivel in config.NIVELES else "personalizada"
         estilo.fijar_kpi(self.kpis["capacidad"], plural(capacidad, "mensaje"),
@@ -118,13 +124,16 @@ class Inicio:
             limite = proteccion.limite_del_telefono(reglas, t)
             enviados = hoy.get(t["id"], 0)
             restringido = proteccion.restringido(t)
-            color = estilo.ROJO if restringido else COLOR_TELEFONO[e.clave]
-            detalle = "Restringido por WhatsApp" if restringido else e.texto
+            color = (estilo.ROJO if restringido else COLOR_TIPO.get(e.tipo, estilo.VERDE) if e.listo else
+                     COLOR_TELEFONO[e.clave])
+            plataforma = config.CANALES[config.canal_de(e.tipo)]["nombre"]
+            detalle = (f"Restringida por {plataforma} hasta el {proteccion.fin_restriccion(t):%d/%m %H:%M}"
+                       if restringido else e.texto)
             calentando = proteccion.dia_calentamiento(t)
-            if calentando:
+            if calentando and not restringido:
                 detalle += f" · calentamiento día {calentando[0]} de {calentando[1]}"
             filas.append(ft.Container(ft.Row([
-                estilo.icono_caja(ft.Icons.PHONE_ANDROID, color, 34),
+                estilo.icono_caja(ICONO_TIPO.get(e.tipo, ft.Icons.PHONE_ANDROID), color, 34),
                 ft.Column([ft.Text(t["nombre"], size=13.5, weight=ft.FontWeight.W_600, max_lines=1,
                                    overflow=ft.TextOverflow.ELLIPSIS),
                            secundario(detalle, 11.5, max_lines=1)], spacing=0, expand=True),
@@ -136,9 +145,10 @@ class Inicio:
                 spacing=12), padding=ft.Padding.symmetric(vertical=8),
                 border=ft.Border(bottom=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT))))
         if not filas:
-            filas = [estilo.estado_vacio(ft.Icons.PHONE_ANDROID_OUTLINED, "Aún no hay teléfonos",
-                                         "Conecta un teléfono Android por cable USB y sigue los pasos.",
-                                         [boton("Agregar teléfono", ft.Icons.ADD, accion(self._agregar), "primario")],
+            filas = [estilo.estado_vacio(ft.Icons.DEVICES_OUTLINED, "Aún no hay cuentas",
+                                         "Conecta un teléfono Android por cable, o vincula tu WhatsApp o tu Telegram "
+                                         "con un código QR.",
+                                         [boton("Agregar cuenta", ft.Icons.ADD, accion(self._agregar), "primario")],
                                          alto=220)]
         self.lista_telefonos.controls = filas
         actualizar(self.lista_telefonos, *self.kpis.values())
@@ -147,7 +157,7 @@ class Inicio:
         self.app.ir("telefonos")
         vista = self.app.secciones.get("telefonos")
         if vista:
-            vista.agregar()
+            vista.elegir_tipo()
 
     # ── Campaña ──
 
@@ -163,8 +173,8 @@ class Inicio:
         if not campana:
             self.campana.controls = [
                 ft.Text("Tu primera campaña", size=15, weight=ft.FontWeight.W_700),
-                secundario("Carga tu lista de números (Excel, CSV o pegada), escribe el mensaje y elige los "
-                           "teléfonos. EnvíaPro se encarga del ritmo para cuidar tus cuentas.", 12.5),
+                secundario("Carga tu lista de números (Excel, CSV o pegada), escribe el mensaje y elige las "
+                           "cuentas. EnvíaPro se encarga del ritmo para cuidar tus números.", 12.5),
                 boton("Nueva campaña", ft.Icons.ADD_COMMENT_OUTLINED, accion(app.nueva_campana), "primario")]
             actualizar(self.campana)
             return
@@ -177,7 +187,9 @@ class Inicio:
             secundario(f"Creada {fh_relativa(campana['creada'])} · {plural(conteo['total'], 'número')}", 12),
             ft.Row([ft.Text(f"{100 * conteo['procesados'] / total:.0f} %", size=28, weight=ft.FontWeight.W_700),
                     secundario("procesado", 12)], spacing=6, vertical_alignment=ft.CrossAxisAlignment.END),
-            barra_conteo(conteo), leyenda_conteo(conteo, 11.5),
+            barra_conteo(conteo), leyenda_conteo(conteo, 11.5, campana.get("canal") or "whatsapp"),
+            *([secundario(f"{plural(conteo['respuestas'], 'persona respondió', 'personas respondieron')}", 12)]
+              if conteo["respuestas"] else []),
             boton("Ver detalle", ft.Icons.ARROW_FORWARD, accion(app.ver_campana, campana["id"]), "tonal"),
         ]
         actualizar(self.campana)
@@ -187,26 +199,65 @@ class Inicio:
     def _pintar_alertas(self):
         app, db = self.app, self.db
         alertas = []
-        if not app.adb.ruta:
+        estados = app.dispositivos.estados()
+        android = [e for e in estados if e.tipo == "android"]
+        if not app.adb.ruta and android:
             alertas.append((estilo.ROJO, ft.Icons.BUILD_CIRCLE_OUTLINED, "Falta instalar ADB",
                             "Sin ADB no se puede hablar con los teléfonos. Se instala con un clic.", "ajustes"))
-        estados = app.dispositivos.estados()
-        if app.adb.ruta and not estados:
-            alertas.append((estilo.AZUL, ft.Icons.ADD_TO_HOME_SCREEN, "Conecta tu primer teléfono",
-                            "Por cable USB, con la depuración USB activada.", "telefonos"))
-        sin_permiso = [e for e in estados if e.clave == "sin_autorizar"] or app.dispositivos.sin_autorizar()
+        if not estados:
+            alertas.append((estilo.AZUL, ft.Icons.ADD_TO_HOME_SCREEN, "Agrega tu primera cuenta",
+                            "Un teléfono Android por cable, o tu WhatsApp o Telegram con un código QR.",
+                            "telefonos"))
+        sin_permiso = [e for e in android if e.clave == "sin_autorizar"] or \
+            (app.adb.ruta and app.dispositivos.sin_autorizar())
         if sin_permiso:
             alertas.append((estilo.AMBAR, ft.Icons.PHONELINK_LOCK, "Un teléfono espera tu permiso",
                             "En la pantalla del teléfono toca «Permitir» (marca «Permitir siempre»).", "telefonos"))
-        desconectados = [e.telefono["nombre"] for e in estados if e.clave in ("sin_conexion", "offline")]
+        desconectados = [e.telefono["nombre"] for e in android if e.clave in ("sin_conexion", "offline")
+                         and e.telefono.get("activo", 1)]
         if desconectados:
             alertas.append((estilo.GRIS, ft.Icons.LINK_OFF,
                             f"{plural(len(desconectados), 'teléfono desconectado', 'teléfonos desconectados')}",
                             ", ".join(desconectados[:3]) + " · toca para conectar por WiFi", "telefonos"))
-        restringidos = [e.telefono["nombre"] for e in estados if proteccion.restringido(e.telefono)]
-        if restringidos:
-            alertas.append((estilo.ROJO, ft.Icons.GPP_BAD_OUTLINED, "Cuenta restringida por WhatsApp",
-                            ", ".join(restringidos) + " · fuera de los envíos por 24 h", "telefonos"))
+        for e in estados:
+            if e.tipo == "android" or not e.telefono.get("activo", 1):
+                continue
+            nombre = e.telefono["nombre"]
+            plataforma = config.CANALES[config.canal_de(e.tipo)]["nombre"]
+            if e.clave == "suspendida":
+                alertas.append((estilo.ROJO, ft.Icons.BLOCK, f"{plataforma} suspendió «{nombre}»",
+                                "La cuenta fue bloqueada. Revísala en el teléfono; si la recuperas, vuelve a "
+                                "vincularla.", "telefonos"))
+            elif e.clave in ("sesion_cerrada", "sin_vincular") and e.telefono.get("cuenta"):
+                alertas.append((estilo.AMBAR, ft.Icons.QR_CODE_2, f"«{nombre}» se desvinculó",
+                                "La sesión se cerró desde el teléfono o caducó. Vuelve a escanear el QR en Cuentas.",
+                                "telefonos"))
+            elif e.clave == "necesita_clave":
+                alertas.append((estilo.AMBAR, ft.Icons.PASSWORD, f"«{nombre}» pide su contraseña",
+                                "Telegram pide la verificación en dos pasos para terminar de vincular.", "telefonos"))
+            elif e.clave == "falla":
+                sesion = app.sesiones.sesion(e.telefono["id"])
+                alertas.append((estilo.ROJO, ft.Icons.ERROR_OUTLINE, f"«{nombre}» no pudo conectarse",
+                                ((sesion.detalle if sesion else "") or "Revísala en Cuentas.")[:120], "telefonos"))
+        for e in estados:
+            if proteccion.restringido(e.telefono):
+                plataforma = config.CANALES[config.canal_de(e.tipo)]["nombre"]
+                fin = proteccion.fin_restriccion(e.telefono)
+                alertas.append((estilo.ROJO, ft.Icons.GPP_BAD_OUTLINED,
+                                f"{plataforma} restringió «{e.telefono['nombre']}»",
+                                f"Descansa hasta el {fin:%d/%m a las %H:%M}; después vuelve a calentar.",
+                                "telefonos"))
+        desde = ahora().replace(hour=0, minute=0, second=0, microsecond=0)
+        respuestas = db.respuestas_desde(desde)
+        if respuestas:
+            alertas.append((estilo.CIAN, ft.Icons.REPLY_ALL,
+                            f"{plural(respuestas, 'respuesta', 'respuestas')} hoy",
+                            "Contesta a quien preguntó algo: una cuenta que conversa es una cuenta sana.",
+                            "respuestas"))
+        if not app.ajustes.get("baja_activa"):
+            alertas.append((estilo.AMBAR, ft.Icons.EXIT_TO_APP, "Los mensajes no dicen cómo darse de baja",
+                            "Quien no puede salir de la lista, reporta el número. Actívalo en Ajustes.",
+                            "ajustes_bajas"))
         if not app.motor.activo:
             pendientes = [c for c in db.campanas(limite=20) if c["estado"] in ("pausada", "detenida", "lista")
                           and c["conteo"]["pendiente"]]
@@ -231,7 +282,7 @@ class Inicio:
         if not filas:
             filas = [ft.Container(ft.Row([estilo.icono_caja(ft.Icons.VERIFIED_OUTLINED, estilo.VERDE, 34),
                                           ft.Column([ft.Text("Todo en orden", size=13.5, weight=ft.FontWeight.W_600),
-                                                     secundario("Tus teléfonos y la protección están listos.", 12)],
+                                                     secundario("Tus cuentas y la protección están listas.", 12)],
                                                     spacing=1, expand=True)], spacing=12), padding=10)]
         self.alertas.controls = filas
         actualizar(self.alertas)
@@ -241,6 +292,10 @@ class Inicio:
             self.app.ver_campana(destino[1])
         elif destino == "ajustes":
             self.app.ir("ajustes", apartado="herramientas" if not self.app.adb.ruta else "proteccion")
+        elif destino == "ajustes_bajas":
+            self.app.ir("ajustes", apartado="respuestas")
+        elif destino == "respuestas":
+            self.app.ir("contactos", pestana="respuestas")
         else:
             self.app.ir(destino)
 
